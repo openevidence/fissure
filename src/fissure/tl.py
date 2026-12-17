@@ -98,7 +98,7 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     model._is_megascale = bool(meta["is_megascale"])
     if model._is_megascale:
         model._X_ref = np.ascontiguousarray(meta["X_ref"], dtype=np.float32)
-        model.labels_ = ref.obs[key_ref].astype(int).to_numpy(dtype=np.int32)
+        model.labels_ = np.asarray(ref.obs[key_ref]).astype(np.int32)
     else:
         rep_ref = str(meta["params"]["use_rep"])
         X_raw = _extract_matrix(ref, use_rep=rep_ref)
@@ -111,7 +111,7 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
         X_c = (X_raw.astype(np.float64) - model._mean_[None, :]).astype(np.float32)
         canon_ord = canonical_row_order(X_c)
         model._X_ref = np.ascontiguousarray(X_c[canon_ord], dtype=np.float32)
-        model.labels_ = ref.obs[key_ref].astype(int).to_numpy(dtype=np.int32)
+        model.labels_ = np.asarray(ref.obs[key_ref]).astype(np.int32)
     return model
 
 
@@ -141,11 +141,15 @@ def predict(
         rep_q = str(ref.uns[key_ref]["params"]["use_rep"])
     X_new = _extract_matrix(target, use_rep=rep_q)
     probs, novelty = model.predict_proba(X_new)
+    leaf_pred = np.argmax(probs, axis=1).astype(np.int32)
     if n_clusters is not None and 1 <= n_clusters < model.n_clusters_:
-        pred = model.predict(X_new, n_clusters=n_clusters)
+        leaf_map = model._leaf_to_coarse_map(n_clusters)
+        pred = leaf_map[leaf_pred]
         n_cats = n_clusters
     else:
-        pred = np.argmax(probs, axis=1)
+        if n_clusters is not None and n_clusters < 1:
+            raise ValueError("n_clusters must be >= 1.")
+        pred = leaf_pred
         n_cats = model.n_clusters_
     conf = np.max(probs, axis=1)
 

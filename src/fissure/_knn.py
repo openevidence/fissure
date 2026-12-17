@@ -42,16 +42,16 @@ def _topk_rows_numba(
     out_dist = np.empty((B, k), dtype=np.float32)
     for i in prange(B):
         qi = q_orig[i]
-        best_d = np.full(k, np.inf, dtype=np.float32)
+        best_d = np.full(k, np.inf, dtype=np.float64)
         best_id = np.full(k, -1, dtype=np.int32)
-        max_d = np.float32(np.inf)
+        max_d = np.float64(np.inf)
         for j in range(C):
             cid = cand_orig[j]
             if mask_self and cid == qi:
                 continue
-            val = d2[i, j]
+            val = float(d2[i, j])
             if val < 0.0:
-                val = np.float32(0.0)
+                val = 0.0
             if val < max_d or (val == max_d and cid < best_id[k - 1]):
                 pos = k - 1
                 while pos > 0 and (
@@ -65,7 +65,7 @@ def _topk_rows_numba(
                 max_d = best_d[k - 1]
         for t in range(k):
             out_idx[i, t] = best_id[t]
-            out_dist[i, t] = math.sqrt(best_d[t]) if best_d[t] > 0.0 else np.float32(0.0)
+            out_dist[i, t] = np.float32(math.sqrt(best_d[t])) if best_d[t] > 0.0 else np.float32(0.0)
     return out_idx, out_dist
 
 
@@ -73,6 +73,7 @@ def _exact_knn_gpu(X: np.ndarray, k: int, batch_size: int = 4096) -> Tuple[np.nd
     """Exact deterministic Euclidean k-NN on CUDA GPU (excluding self)."""
     device = torch.device("cuda")
     X_t = torch.as_tensor(np.ascontiguousarray(X, dtype=np.float32), device=device)
+    X_t = X_t - X_t.mean(dim=0, keepdim=True)
     N = X_t.shape[0]
     k = min(k, N - 1)
     x_norm2 = (X_t * X_t).sum(dim=1)
@@ -99,6 +100,9 @@ def _exact_knn_query_gpu(
     device = torch.device("cuda")
     Xr = torch.as_tensor(np.ascontiguousarray(X_ref, dtype=np.float32), device=device)
     Xq = torch.as_tensor(np.ascontiguousarray(X_query, dtype=np.float32), device=device)
+    mu = Xr.mean(dim=0, keepdim=True)
+    Xr = Xr - mu
+    Xq = Xq - mu
     Nq = Xq.shape[0]
     k = min(k, Xr.shape[0])
     r_norm2 = (Xr * Xr).sum(dim=1)
@@ -146,14 +150,17 @@ def _exact_knn_cpu(X: np.ndarray, k: int, batch_size: int = 1024) -> Tuple[np.nd
                     c += 1
         return out_i, out_d
 
-    x_norm2 = np.einsum("ij,ij->i", X32, X32)
+    X64 = X32.astype(np.float64)
+    X64 -= X64.mean(axis=0, keepdims=True)
+    x_norm2 = np.einsum("ij,ij->i", X64, X64)
     idx_out = np.empty((N, k), dtype=np.int32)
     dist_out = np.empty((N, k), dtype=np.float32)
     all_ids = np.arange(N, dtype=np.int32)
-    XT = X32.T
-    for start in range(0, N, batch_size):
-        end = min(start + batch_size, N)
-        xb = X32[start:end]
+    XT = X64.T
+    step = min(batch_size, 512)
+    for start in range(0, N, step):
+        end = min(start + step, N)
+        xb = X64[start:end]
         d2 = x_norm2[start:end, None] + x_norm2[None, :] - 2.0 * (xb @ XT)
         q_ids = np.arange(start, end, dtype=np.int32)
         bi, bd = _topk_rows_numba(d2, all_ids, q_ids, k, True)
@@ -179,19 +186,21 @@ def _build_cpu_voronoi(
     ord_p = np.argsort(proj, kind="mergesort")
     centroids = X32[ord_p[np.linspace(0, N - 1, M, dtype=np.int32)]].copy()
 
-    x_norm2 = np.einsum("ij,ij->i", X32, X32)
+    X64 = X32.astype(np.float64)
+    x_norm2 = np.einsum("ij,ij->i", X64, X64)
     assign = np.empty(N, dtype=np.int32)
     for _ in range(3):
-        c_norm2 = np.einsum("ij,ij->i", centroids, centroids)
+        c64 = centroids.astype(np.float64)
+        c_norm2 = np.einsum("ij,ij->i", c64, c64)
         new_sum = np.zeros((M, D), dtype=np.float64)
         new_cnt = np.zeros(M, dtype=np.int64)
-        CT = centroids.T
+        CT = c64.T
         for s in range(0, N, 4096):
             e = min(s + 4096, N)
-            d2 = x_norm2[s:e, None] + c_norm2[None, :] - 2.0 * (X32[s:e] @ CT)
+            d2 = x_norm2[s:e, None] + c_norm2[None, :] - 2.0 * (X64[s:e] @ CT)
             lbl = np.argmin(d2, axis=1).astype(np.int32)
             assign[s:e] = lbl
-            np.add.at(new_sum, lbl, X32[s:e])
+            np.add.at(new_sum, lbl, X64[s:e])
             np.add.at(new_cnt, lbl, 1)
         ne = new_cnt > 0
         centroids[ne] = (new_sum[ne] / new_cnt[ne, None]).astype(np.float32)
@@ -200,7 +209,7 @@ def _build_cpu_voronoi(
     counts = np.bincount(assign, minlength=M)
     offsets = np.zeros(M + 1, dtype=np.int32)
     offsets[1:] = np.cumsum(counts)
-    return centroids, ord_c, offsets, X32[ord_c], x_norm2[ord_c]
+    return centroids, ord_c, offsets, X32[ord_c], np.einsum("ij,ij->i", X32[ord_c], X32[ord_c])
 
 
 def _ivf_knn_cpu(X: np.ndarray, k: int, n_probe: int = 28) -> Tuple[np.ndarray, np.ndarray]:
@@ -252,9 +261,13 @@ def _ivf_knn_cpu(X: np.ndarray, k: int, n_probe: int = 28) -> Tuple[np.ndarray, 
                         break
         cand_X = np.vstack(cs)
         cand_orig = np.concatenate(co)
-        cand_n2 = np.concatenate(cn)
 
-        d2 = q_n2[:, None] + cand_n2[None, :] - 2.0 * (q_X @ cand_X.T)
+        shift = centroids[b].astype(np.float64)
+        q_s = q_X.astype(np.float64) - shift[None, :]
+        c_s = cand_X.astype(np.float64) - shift[None, :]
+        q_sn2 = np.einsum("ij,ij->i", q_s, q_s)
+        c_sn2 = np.einsum("ij,ij->i", c_s, c_s)
+        d2 = q_sn2[:, None] + c_sn2[None, :] - 2.0 * (q_s @ c_s.T)
         bi, bd = _topk_rows_numba(d2, cand_orig, q_orig, k, True)
         idx_out[q_orig] = bi
         dist_out[q_orig] = bd
@@ -278,16 +291,20 @@ def _exact_knn_query_cpu(
             return inds.reshape(-1, 1).astype(np.int32), dists.reshape(-1, 1).astype(np.float32)
         return inds.astype(np.int32), dists.astype(np.float32)
 
-    r_norm2 = np.einsum("ij,ij->i", Xr, Xr)
-    q_norm2 = np.einsum("ij,ij->i", Xq, Xq)
+    mu = Xr.mean(axis=0, dtype=np.float64)
+    Xr64 = Xr.astype(np.float64) - mu[None, :]
+    Xq64 = Xq.astype(np.float64) - mu[None, :]
+    r_norm2 = np.einsum("ij,ij->i", Xr64, Xr64)
+    q_norm2 = np.einsum("ij,ij->i", Xq64, Xq64)
     idx_out = np.empty((Nq, k), dtype=np.int32)
     dist_out = np.empty((Nq, k), dtype=np.float32)
     all_r = np.arange(Nr, dtype=np.int32)
-    dummy_q = np.full(batch_size, -1, dtype=np.int32)
-    XrT = Xr.T
-    for start in range(0, Nq, batch_size):
-        end = min(start + batch_size, Nq)
-        xb = Xq[start:end]
+    step = min(batch_size, 512)
+    dummy_q = np.full(step, -1, dtype=np.int32)
+    XrT = Xr64.T
+    for start in range(0, Nq, step):
+        end = min(start + step, Nq)
+        xb = Xq64[start:end]
         d2 = q_norm2[start:end, None] + r_norm2[None, :] - 2.0 * (xb @ XrT)
         b_len = end - start
         if k == 1:
@@ -364,8 +381,12 @@ def _ivf_knn_query_cpu(
                         break
         cand_X = np.vstack(cs)
         cand_orig = np.concatenate(co)
-        cand_n2 = np.concatenate(cn)
-        d2 = q_n2[:, None] + cand_n2[None, :] - 2.0 * (q_X @ cand_X.T)
+        shift = centroids[b].astype(np.float64)
+        q_s = q_X.astype(np.float64) - shift[None, :]
+        c_s = cand_X.astype(np.float64) - shift[None, :]
+        q_sn2 = np.einsum("ij,ij->i", q_s, q_s)
+        c_sn2 = np.einsum("ij,ij->i", c_s, c_s)
+        d2 = q_sn2[:, None] + c_sn2[None, :] - 2.0 * (q_s @ c_s.T)
         if k == 1:
             inds = np.argmin(d2, axis=1)
             idx_out[q_orig, 0] = cand_orig[inds]
@@ -453,12 +474,16 @@ def _ivf_knn_gpu(X: np.ndarray, k: int, n_probe: int = 16) -> Tuple[np.ndarray, 
                     if tot_c > k:
                         break
         cand_X = torch.cat(cs, dim=0); cand_orig = torch.cat(co, dim=0)
-        cand_n2 = (cand_X * cand_X).sum(dim=1)
+        shift = centroids[b : b + 1]
+        q_s = q_X - shift
+        c_s = cand_X - shift
+        q_sn2 = (q_s * q_s).sum(dim=1)
+        c_sn2 = (c_s * c_s).sum(dim=1)
         q_len = hi - lo
         q_step = max(512, min(q_len, 4096))
         for qs in range(0, q_len, q_step):
             qe = min(qs + q_step, q_len)
-            d2 = q_n2[qs:qe, None] + cand_n2[None, :] - 2.0 * (q_X[qs:qe] @ cand_X.T)
+            d2 = q_sn2[qs:qe, None] + c_sn2[None, :] - 2.0 * (q_s[qs:qe] @ c_s.T)
             d2.clamp_(min=0.0)
             d2.masked_fill_(q_orig[qs:qe, None] == cand_orig[None, :], float("inf"))
             vals, inds = torch.topk(d2, k=k, dim=1, largest=False, sorted=True)
@@ -475,6 +500,9 @@ def _ivf_knn_query_gpu(
     device = torch.device("cuda")
     Xr = torch.as_tensor(np.ascontiguousarray(X_ref, dtype=np.float32), device=device)
     Xq = torch.as_tensor(np.ascontiguousarray(X_query, dtype=np.float32), device=device)
+    mu = Xr.mean(dim=0, keepdim=True)
+    Xr = Xr - mu
+    Xq = Xq - mu
     Nr, D = Xr.shape
     Nq = Xq.shape[0]
     k = min(k, Nr)
@@ -557,12 +585,16 @@ def _ivf_knn_query_gpu(
                     if tot_c >= k:
                         break
         cand_X = torch.cat(cs, dim=0); cand_orig = torch.cat(co, dim=0)
-        cand_n2 = (cand_X * cand_X).sum(dim=1)
+        shift = centroids[b : b + 1]
+        q_s = q_X - shift
+        c_s = cand_X - shift
+        q_sn2 = (q_s * q_s).sum(dim=1)
+        c_sn2 = (c_s * c_s).sum(dim=1)
         q_len = qhi - qlo
         q_step = max(512, min(q_len, 4096))
         for qs in range(0, q_len, q_step):
             qe = min(qs + q_step, q_len)
-            d2 = q_n2[qs:qe, None] + cand_n2[None, :] - 2.0 * (q_X[qs:qe] @ cand_X.T)
+            d2 = q_sn2[qs:qe, None] + c_sn2[None, :] - 2.0 * (q_s[qs:qe] @ c_s.T)
             d2.clamp_(min=0.0)
             vals, inds = torch.topk(d2, k=k, dim=1, largest=False, sorted=True)
             idx_out[q_orig[qs:qe]] = cand_orig[inds].to(torch.int32)

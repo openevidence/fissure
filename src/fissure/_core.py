@@ -580,12 +580,14 @@ class Fissure:
         idx, dist = query_knn(self._X_ref, Xq, k=k_q, device=self._device_resolved_)
         d2 = dist.astype(np.float64) ** 2
         rho_q = np.maximum(dist[:, 0].astype(np.float64), 0.0)
+        pos_ref = self._tau2_ref[self._tau2_ref > 0.0]
+        tau_floor = float(np.median(pos_ref)) * 1e-6 if len(pos_ref) > 0 else 1e-30
         inner_end = max(2, min(k_q, max(3, k_q // 2)))
         if k_q == 1:
-            tau2_q = np.maximum(d2[:, 0], 1e-12)
+            tau2_q = np.maximum(d2[:, 0], tau_floor)
         else:
             tau2_q = np.maximum(
-                np.median(d2[:, 1:inner_end] - (rho_q * rho_q)[:, None], axis=1), 1e-12
+                np.median(d2[:, 1:inner_end] - (rho_q * rho_q)[:, None], axis=1), tau_floor
             )
 
         rho_nb = self._rho_ref[idx]
@@ -607,7 +609,7 @@ class Fissure:
         probs /= row_sums
 
         d_nb1 = np.maximum(0.0, d2[:, 0] - rho_nb[:, 0] ** 2)
-        novelty = np.sqrt(d_nb1 / np.maximum(tau2_nb[:, 0], 1e-12))
+        novelty = np.sqrt(d_nb1 / np.maximum(tau2_nb[:, 0], tau_floor))
         return probs.astype(np.float32), novelty.astype(np.float32)
 
     def predict(self, X_new: np.ndarray, n_clusters: Optional[int] = None) -> np.ndarray:
