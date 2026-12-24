@@ -1737,3 +1737,280 @@ def test_v0120_shared_shell_block_mixed_inner_boundary_and_empty_last_row():
         b_e, np.array([1.0, 1.0, 0.0]), np.array([1, 1, 0], dtype=np.int32), np.array([0, 0, 0], dtype=np.int32),
     ).toarray()
     assert w_e.shape == (3, 3) and np.allclose(w_e[2], 0.0)
+
+
+def test_pilot_tie_shell_biconnected_fixed_point_invariance():
+    """Pilot tie-shell union eliminates column-order/rotation flips in _scope._balance."""
+    from fissure._graph import _contacts
+    from fissure._support import Rows, quadrature
+
+    cols = []
+
+    def add_e(u, v, mult):
+        col = np.zeros(16, dtype=np.float64)
+        col[u] = 1.0
+        col[v] = 1.0
+        for _ in range(mult):
+            cols.append(col)
+
+    for base in (0, 8):
+        for i in range(8):
+            for j in range(i + 1, 8):
+                cd = min((j - i) % 8, (i - j) % 8)
+                if cd == 1:
+                    add_e(base + i, base + j, 2)
+                elif cd in (2, 3):
+                    add_e(base + i, base + j, 3)
+                elif cd == 4:
+                    add_e(base + i, base + j, 4)
+    ep = [0, 4, 8, 12]
+    add_e(0, 8, 2)
+    add_e(4, 12, 2)
+    rem = [1, 2, 3, 5, 6, 7]
+    for k_i, u in enumerate(rem):
+        add_e(u, 8 + u, 1)
+        add_e(u, 8 + rem[(k_i + 1) % len(rem)], 1)
+
+    X = np.hstack([np.eye(16), np.column_stack(cols)])
+    oth = [i for i in range(16) if i not in ep]
+    p_last = ep + oth + list(range(16, X.shape[1]))
+    p_first = oth + ep + list(range(16, X.shape[1]))
+    rng = np.random.default_rng(1201)
+    q_orth, r_orth = np.linalg.qr(rng.standard_normal((X.shape[1], X.shape[1])))
+    q_orth *= np.where(np.diag(r_orth) >= 0, 1.0, -1.0)
+
+    ref_width = None
+    for Xm in (X[:, p_last].copy(), X[:, p_first].copy(), X @ q_orth):
+        xr = Rows(Xm)
+        sites, _, _, spread = quadrature(xr, "cpu", return_spread=True)
+        _, _, width, pop, _, _, _ = _contacts(sites, "cpu", len(xr.span()), spread=spread)
+        assert np.all(pop == 16)
+        if ref_width is None:
+            ref_width = width
+        else:
+            np.testing.assert_allclose(width, ref_width, rtol=1e-12, atol=1e-12)
+        m = Fissure(device="cpu").fit(Xm)
+        assert m.stats_.get("n_components", 1) == 1
+        assert m.stats_["n_candidates"] == 2
+        assert m.n_clusters_ == 2
+
+    # Partial-row tie-shell path and IEEE-754 probe/scan monotonicity fixture:
+    # Promoting row 0 pilot from 3 to 4 must never shrink the biconnected block (10 -> 5),
+    # and partial-row scans must match full-row scans identically at both pilots.
+    from fissure._knn import compute_knn, wilkinson_tol
+    from fissure._scope import _population_shells
+
+    eps = np.finfo(np.float64).eps
+    pts_mono = np.array([
+        [0.0, 0.0],
+        [-0.5, 0.0],
+        [-0.75, 0.0],
+        [-0.6, 0.8],
+        [-0.6, -0.8],
+        [1.0 + 10.0 * eps, 0.0],
+        [1.0625, 0.0],
+        [1.125, 0.0],
+        [1.1875, 0.0],
+        [0.9375, 0.8125],
+    ], dtype=np.float64) + np.array([5.0 / 64.0, 0.0])
+    idx_m, dist_m = compute_knn(pts_mono, 5, "cpu")
+    d2_m = dist_m * dist_m
+    rows_m = np.arange(len(pts_mono))
+    pops_by_p0 = {}
+    for p0_val in (3, 4):
+        pilot_m = np.full(len(pts_mono), 4, dtype=np.int64)
+        pilot_m[0] = p0_val
+        dk_m = d2_m[rows_m, pilot_m - 1]
+        tol_m = wilkinson_tol(pts_mono, dk_m)
+        hi_m = dk_m + tol_m
+        tied_m = d2_m[rows_m, pilot_m] <= hi_m + 2.0 * np.spacing(hi_m)
+        assert 0 < int(tied_m.sum()) < len(pts_mono)
+        pop_part, st_part = _population_shells(idx_m, pilot_m, pts_mono, dk_m, tol_m, tied_m)
+        pop_full, st_full = _population_shells(idx_m, pilot_m, pts_mono, dk_m, tol_m, np.ones(len(pts_mono), dtype=bool))
+        np.testing.assert_array_equal(pop_part, pop_full)
+        np.testing.assert_array_equal(st_part, st_full)
+        pops_by_p0[p0_val] = pop_part
+    assert np.all(pops_by_p0[4] >= pops_by_p0[3])
+    assert int(pops_by_p0[3].max()) == 10 and int(pops_by_p0[4].max()) == 10
+
+
+def test_boundary_cutoff_only_tie_detection_in_build_graph():
+    """Exact tie solely between ranks sizes[i]-1 and sizes[i] must trigger tie-shell assembly."""
+    from fissure._graph import _build_graph, _contacts
+    from fissure._support import Rows, quadrature
+
+    x1d = np.array(
+        [1353 * j + j * j for j in range(15)] + [-(1353 * 10 + 100)],
+        dtype=np.float64,
+    )[:, None]
+    for Xm in (x1d, -x1d):
+        xr = Rows(Xm)
+        sites, ow, count, spread = quadrature(xr, "cpu", return_spread=True)
+        idx, dist, width, pop, inv, state, frozen = _contacts(sites, "cpu", len(xr.span()), spread=spread)
+        w_auto, _, _, _, _, _ = _build_graph(
+            sites, count, idx, dist, width, pop, inv, state, frozen, return_state=True, spread=spread
+        )
+        w_full, _, _, _, _, _ = _build_graph(
+            sites, count, idx, dist, width, pop, inv, state, frozen, return_state=True, spread=spread, has_ties=True
+        )
+        np.testing.assert_allclose(w_auto.toarray(), w_full.toarray(), rtol=1e-12, atol=1e-12)
+        r0, ra, rb = int(ow[0]), int(ow[10]), int(ow[15])
+        assert w_auto[r0, ra] == pytest.approx(w_full[r0, ra], rel=1e-12, abs=1e-12)
+        assert w_auto[r0, rb] == pytest.approx(w_full[r0, rb], rel=1e-12, abs=1e-12)
+
+
+def test_transfer_tie_shells_exact_and_permutation_invariant():
+    """Online predict_proba uses fractional boundary-shell weights and is invariant to tie order."""
+    # 1. Equidistant query across two symmetric 8-vertex blocks: col swap must keep (0.5, 0.5)
+    X_tr = np.zeros((16, 18), dtype=np.float64)
+    X_tr[:8, 0] = 10.0
+    X_tr[8:, 1] = 10.0
+    X_tr[:, 2:] = np.eye(16)
+    q = np.zeros((1, 18), dtype=np.float64)
+    q[0, 0] = 10.0
+    q[0, 1] = 10.0
+    perm = [1, 0] + list(range(2, 18))
+
+    for Xm, qm, q_self in (
+        (X_tr, q, X_tr[:1]),
+        (X_tr[:, perm].copy(), q[:, perm].copy(), X_tr[:1, perm].copy()),
+    ):
+        m = Fissure(device="cpu").fit(Xm)
+        la, lb = int(m.labels_[0]), int(m.labels_[8])
+        assert la != lb
+        p, nov = m.predict_proba(qm)
+        assert p[0, la] == pytest.approx(0.5, abs=1e-6)
+        assert p[0, lb] == pytest.approx(0.5, abs=1e-6)
+        assert np.isfinite(nov[0]) and nov[0] > 0.0
+        p_self, _ = m.predict_proba(q_self)
+        assert p_self[0, la] == pytest.approx(1.0, abs=1e-6)
+
+    # 2. Mixed strict-inner + boundary-tied query matches closed-form fractional Shepard expectation
+    import math
+    import sys
+
+    _core_mod = sys.modules[Fissure.__module__]
+
+    m_syn = Fissure(device="cpu")
+    m_syn._device_resolved_ = "cpu"
+    m_syn.n_clusters_ = 2
+    m_syn._k_ref = 4
+    m_syn._origin_ = np.zeros(8, dtype=np.float64)
+    m_syn._scale_ = 1.0
+    m_syn._mean_ = np.zeros(8, dtype=np.float64)
+    X_ref = np.zeros((8, 8), dtype=np.float64)
+    X_ref[0, 0] = 1.0
+    X_ref[1, 1] = 1.0
+    for j in range(6):
+        X_ref[2 + j, 2 + j] = 2.0
+    m_syn._X_ref = X_ref
+    m_syn._rho_ref = np.full(8, 0.5, dtype=np.float64)
+    m_syn._tau2_ref = np.array([1.0, 1.0, 0.5, 0.5, 0.5, 1.5, 1.5, 1.5], dtype=np.float64)
+    m_syn._counts_ref = np.ones(8, dtype=np.float64)
+    m_syn._labels_ref = np.array([0, 0, 0, 0, 0, 1, 1, 1], dtype=np.int32)
+    q0 = np.zeros((1, 8), dtype=np.float64)
+    # Closed-form fractional-weight normalization:
+    # Inner (2x cls 0, prob=1): local=0, ref=(1-0.25)/1=0.75, score=-0.375, ratio=1 -> 2*exp(-0.375)
+    # Boundary cls 0 (3x, prob=2/6): local=(4-1)/1.5=2, ref=3.75/0.5=7.5, score=-4.75, ratio=0.5 -> exp(-4.75)/4
+    # Boundary cls 1 (3x, prob=2/6): local=2, ref=3.75/1.5=2.5, score=-2.25, ratio=0.5 -> exp(-2.25)/4
+    mass0 = 2.0 * math.exp(-0.375) + 0.25 * math.exp(-4.75)
+    mass1 = 0.25 * math.exp(-2.25)
+    expected_p0 = mass0 / (mass0 + mass1)
+    expected_nov = math.sqrt(2.0)
+
+    p_a, nov_a = m_syn._vote(q0)
+    assert p_a[0, 0] == pytest.approx(expected_p0, rel=1e-6, abs=0)
+    assert nov_a[0] == pytest.approx(expected_nov, rel=1e-12, abs=0)
+
+    # Multi-batch shell streaming must match single-batch evaluation bit-for-bit
+    q_many = np.zeros((5, 8), dtype=np.float64)
+    p_one, nov_one = m_syn._vote(q_many)
+    old_budget = _core_mod._SHELL_NNZ_BUDGET
+    try:
+        _core_mod._SHELL_NNZ_BUDGET = 10
+        p_batched, nov_batched = m_syn._vote(q_many)
+    finally:
+        _core_mod._SHELL_NNZ_BUDGET = old_budget
+    np.testing.assert_array_equal(p_one, p_batched)
+    np.testing.assert_array_equal(nov_one, nov_batched)
+
+    # Permuting tied boundary rows preserves both probability and novelty
+    rev = np.array([0, 1, 5, 6, 7, 2, 3, 4])
+    m_syn._X_ref = X_ref[rev].copy()
+    m_syn._tau2_ref = m_syn._tau2_ref[rev].copy()
+    m_syn._labels_ref = m_syn._labels_ref[rev].copy()
+    p_b, nov_b = m_syn._vote(q0)
+    np.testing.assert_allclose(p_a, p_b, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(nov_a, nov_b, rtol=1e-12, atol=1e-12)
+
+    # 2b. In-range non-zero-width symmetric rotated reference stays (0.5, 0.5) under orthogonal rotation
+    rng_rot = np.random.default_rng(707)
+    Q_rot, R_rot = np.linalg.qr(rng_rot.standard_normal((8, 8)))
+    Q_rot *= np.where(np.diag(R_rot) >= 0, 1.0, -1.0)
+    m_rot = Fissure(device="cpu")
+    m_rot._device_resolved_ = "cpu"
+    m_rot.n_clusters_ = 2
+    m_rot._k_ref = 4
+    m_rot._origin_ = np.zeros(8, dtype=np.float64)
+    m_rot._scale_ = 1.0
+    m_rot._mean_ = np.zeros(8, dtype=np.float64)
+    X_sym_ref = np.eye(8, dtype=np.float64)
+    m_rot._X_ref = X_sym_ref @ Q_rot
+    m_rot._rho_ref = np.full(8, 0.5, dtype=np.float64)
+    m_rot._tau2_ref = np.full(8, 1.0, dtype=np.float64)
+    m_rot._counts_ref = np.ones(8, dtype=np.float64)
+    m_rot._labels_ref = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
+    p_rot, nov_rot = m_rot._vote(np.zeros((1, 8), dtype=np.float64) @ Q_rot)
+    assert p_rot[0, 0] == pytest.approx(0.5, abs=1e-6)
+    assert p_rot[0, 1] == pytest.approx(0.5, abs=1e-6)
+    assert nov_rot[0] == pytest.approx(math.sqrt(1.0 / 1.25), rel=1e-12, abs=0)
+
+    # 3. Sparse k-of-n discrete panel: column permutation causes zero probability drift or label flips
+    rng = np.random.default_rng(202)
+
+    def mk_kofn(n_rows, cols):
+        arr = np.zeros((n_rows, 20), dtype=np.float32)
+        for i in range(n_rows):
+            arr[i, rng.choice(cols, size=2, replace=False)] = 1.0
+        return arr
+
+    X_ktr = np.vstack([mk_kofn(250, np.arange(0, 10)), mk_kofn(250, np.arange(10, 20))])
+    X_kte = np.vstack([
+        mk_kofn(60, np.arange(0, 10)),
+        mk_kofn(60, np.arange(10, 20)),
+        mk_kofn(80, np.arange(0, 20)),
+    ])
+    m0 = Fissure(device="cpu").fit(X_ktr)
+    p0, nov0 = m0.predict_proba(X_kte)
+    for seed in (1, 2, 3):
+        cperm = np.random.default_rng(seed).permutation(20)
+        mp = Fissure(device="cpu").fit(np.ascontiguousarray(X_ktr[:, cperm]))
+        assert mp.n_clusters_ == m0.n_clusters_
+        mapping = np.full(m0.n_clusters_, -1, dtype=np.int32)
+        for c_old in range(m0.n_clusters_):
+            mapping[mp.labels_[np.flatnonzero(m0.labels_ == c_old)[0]]] = c_old
+        assert np.array_equal(np.sort(mapping), np.arange(m0.n_clusters_, dtype=np.int32))
+        assert np.array_equal(mapping[mp.labels_], m0.labels_)
+        pp, novp = mp.predict_proba(np.ascontiguousarray(X_kte[:, cperm]))
+        pp_al = np.empty_like(pp)
+        for c_new, c_old in enumerate(mapping):
+            pp_al[:, c_old] = pp[:, c_new]
+        np.testing.assert_array_equal(p0.argmax(axis=1), pp_al.argmax(axis=1))
+        np.testing.assert_allclose(p0, pp_al, rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(nov0, novp, rtol=1e-12, atol=1e-12)
+
+
+def test_johnson_graph_exact_symmetry_voltage_no_crash():
+    """Exact vertex-transitive Johnson graph J(40, 2) fits cleanly without CG curvature failure."""
+    import itertools
+
+    rows = []
+    for a, b in itertools.combinations(range(40), 2):
+        r = np.zeros(40, dtype=np.float32)
+        r[a] = 1.0
+        r[b] = 1.0
+        rows.append(r)
+    J40 = np.vstack(rows)
+    m = Fissure(device="cpu").fit(J40)
+    assert len(m.labels_) == len(J40)
+    assert m.n_clusters_ >= 1

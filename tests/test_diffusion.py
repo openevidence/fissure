@@ -80,3 +80,51 @@ def test_quotient_noise_matches_dense_stationary_contrasts():
     parts, bg = _background(xr, ev, z, owner, q0, v0, w, state=state)
     assert len(parts) == int(z.max()) + 1
     assert isinstance(bg.local_model, dict) and bg.local_model['km'] >= 1 and bg.variance > 0.0 and bg.rank > 0.0
+
+
+def test_voltage_exact_symmetry_and_near_balanced_scale_invariance():
+    """Exact-symmetry cuts exit cleanly without suppressing near-balanced cuts or internal bottlenecks."""
+    n = 7
+    # 1. Exact symmetry (injection == boundary up to float64 roundoff): uniform 0.1 crossing on equal-degree blocks
+    e_sym = np.ones((2 * n, 2 * n), dtype=np.float64) - np.eye(2 * n)
+    e_sym *= 0.1
+    inj = np.r_[np.full(n, 1.0 / n), np.full(n, -1.0 / n)]
+    for alpha in (1e-60, 1.0, 1e60):
+        voltage, excess, scale = _voltage(csr_matrix(alpha * e_sym), inj, n)
+        assert excess == 0.0
+        assert scale == pytest.approx(alpha * 0.1 * n * n, rel=1e-12, abs=0)
+        np.testing.assert_allclose(voltage[:n], 1.0, rtol=0.0, atol=1e-15)
+        np.testing.assert_allclose(voltage[n:], 0.0, rtol=0.0, atol=1e-15)
+
+    # 2. Near-balanced nonzero cut must NOT be swallowed by the guard and must remain scale-invariant
+    e_nb = np.ones((2 * n, 2 * n), dtype=np.float64) - np.eye(2 * n)
+    e_nb[0, n] += 1e-3
+    e_nb[n, 0] += 1e-3
+    lap = np.diag(e_nb.sum(axis=1)) - e_nb
+    u = np.r_[np.linalg.solve(lap[:-1, :-1], inj[:-1]), 0.0]
+    cut_nb = float(e_nb[:n, n:].sum())
+    exact_excess = cut_nb * float(inj @ u) - 1.0
+    ref_excess = None
+    for alpha in (1e-60, 1.0, 1e60):
+        voltage, excess, scale = _voltage(csr_matrix(alpha * e_nb), inj, n)
+        assert excess == pytest.approx(exact_excess, rel=1e-6, abs=0)
+        assert scale == pytest.approx(alpha * cut_nb, rel=1e-12, abs=0)
+        if ref_excess is None:
+            ref_excess = excess
+        else:
+            assert excess == pytest.approx(ref_excess, rel=1e-11, abs=0)
+
+    # 3. Four-node paths with tiny nonzero current at a zero-boundary vertex:
+    # must not be suppressed by the exact-symmetry guard (unlike a global norm floor).
+    for weights_fn, delta, expected_excess in (
+        (lambda d: [1.0, 1.0, 1.0], 2.0**-50, 2.0 * (2.0**-50) ** 2),
+        (lambda d: [1.0, 1.0, 1.0], 2.0**-52, 2.0 * (2.0**-52) ** 2),
+        (lambda d: [1.0, d * d, 1.0], 2.0**-25, 1.0 + (2.0**-25) ** 2),
+        (lambda d: [d * d, d * d, 1.0], 2.0**-50, 2.0),
+    ):
+        g_bn = np.diag(weights_fn(delta), k=1)
+        g_bn = csr_matrix(g_bn + g_bn.T)
+        inj_bn = np.array([delta, 0.0, 1.0 - delta, -1.0], dtype=np.float64)
+        _, excess_bn, scale_bn = _voltage(g_bn, inj_bn, 3)
+        assert scale_bn == pytest.approx(1.0, rel=1e-12, abs=0)
+        assert excess_bn == pytest.approx(expected_excess, rel=1e-9, abs=0)

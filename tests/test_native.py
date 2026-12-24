@@ -371,6 +371,7 @@ def test_v0140_macos_dylib_ext_loader(monkeypatch, tmp_path):
     monkeypatch.setattr(os, "name", "nt")
     assert _native._ext() == ".dll"
 
+
 def test_v0140_one_mode_bound_resolves_cones():
     """Khintchine one-mode bound resolves exponential cones that v0.13.0 collapsed."""
     hits = 0
@@ -387,3 +388,193 @@ def test_v0140_one_mode_bound_resolves_cones():
         if Fissure(device="cpu").fit(Xc).n_clusters_ >= 2:
             hits += 1
     assert hits >= 14, f"Expected >= 14/20 cones resolved, got {hits}/20"
+
+
+def test_native_tie_shell_cutoff_and_pilot_parity():
+    """Native C++20 pilot tie-shells and cutoff-only tie detection match Python tie-shell assembly."""
+    from fissure._native import _graph as nat_graph
+    from fissure._native._support import Rows as NatRows, quadrature as nat_quad
+
+    # 1. Exact tie solely between ranks sizes[i]-1 and sizes[i] in native build_contacts
+    x1d = np.array(
+        [1353 * j + j * j for j in range(15)] + [-(1353 * 10 + 100)],
+        dtype=np.float64,
+    )[:, None]
+    for Xm in (x1d, -x1d):
+        xr = NatRows(Xm, None, False)
+        sites, ow, count, spread = nat_quad(xr)
+        g_nat, _, _, _ = nat_graph.contacts(sites, count, len(xr.span()), spread)
+        w_nat = sparse.csr_matrix((g_nat.w, g_nat.col, g_nat.ptr), shape=(g_nat.n, g_nat.n)).toarray()
+        r0, ra, rb = int(ow[0]), int(ow[10]), int(ow[15])
+        assert w_nat[r0, ra] > 0.0 and w_nat[r0, rb] > 0.0
+        try:
+            import numba  # noqa: F401
+            from fissure._graph import _build_graph, _contacts
+            from fissure._support import Rows as PyRows, quadrature as py_quad
+        except ImportError:
+            continue
+        pyr = PyRows(Xm)
+        psites, _, pcount, pspread = py_quad(pyr, "cpu", return_spread=True)
+        idx, dist, width, pop, inv, state, frozen = _contacts(psites, "cpu", len(pyr.span()), spread=pspread)
+        w_full, _, _, _, _, _ = _build_graph(
+            psites, pcount, idx, dist, width, pop, inv, state, frozen, return_state=True, spread=pspread, has_ties=True
+        )
+        np.testing.assert_allclose(w_nat, w_full.toarray(), rtol=1e-12, atol=1e-12)
+        assert w_nat[r0, ra] == pytest.approx(w_full[r0, ra], rel=1e-12, abs=1e-12)
+        assert w_nat[r0, rb] == pytest.approx(w_full[r0, rb], rel=1e-12, abs=1e-12)
+
+    # 2. Native pilot tie-shell fixed point is invariant under column reorder & orthogonal rotation
+    cols = []
+
+    def add_e(u, v, mult):
+        col = np.zeros(16, dtype=np.float64)
+        col[u] = 1.0
+        col[v] = 1.0
+        for _ in range(mult):
+            cols.append(col)
+
+    for base in (0, 8):
+        for i in range(8):
+            for j in range(i + 1, 8):
+                cd = min((j - i) % 8, (i - j) % 8)
+                if cd == 1:
+                    add_e(base + i, base + j, 2)
+                elif cd in (2, 3):
+                    add_e(base + i, base + j, 3)
+                elif cd == 4:
+                    add_e(base + i, base + j, 4)
+    ep = [0, 4, 8, 12]
+    add_e(0, 8, 2)
+    add_e(4, 12, 2)
+    rem = [1, 2, 3, 5, 6, 7]
+    for k_i, u in enumerate(rem):
+        add_e(u, 8 + u, 1)
+        add_e(u, 8 + rem[(k_i + 1) % len(rem)], 1)
+    X = np.hstack([np.eye(16), np.column_stack(cols)])
+    oth = [i for i in range(16) if i not in ep]
+    p_last = ep + oth + list(range(16, X.shape[1]))
+    p_first = oth + ep + list(range(16, X.shape[1]))
+    rng = np.random.default_rng(1201)
+    q_orth, r_orth = np.linalg.qr(rng.standard_normal((X.shape[1], X.shape[1])))
+    q_orth *= np.where(np.diag(r_orth) >= 0, 1.0, -1.0)
+    for Xm in (X[:, p_last].copy(), X[:, p_first].copy(), X @ q_orth):
+        m = Fissure(device="cpu").fit(Xm)
+        assert m.stats_.get("n_components", 1) == 1
+        assert m.stats_["n_candidates"] == 2
+        assert m.n_clusters_ == 2
+
+    # 3. Native universal-shell shortcut (200-vertex regular simplex) and IEEE-754 probe monotonicity
+    m_simp = Fissure(device="cpu").fit(np.eye(200, dtype=np.float64))
+    assert m_simp.n_clusters_ == 1
+    eps = np.finfo(np.float64).eps
+    pts_mono = np.array([
+        [0.0, 0.0], [-0.5, 0.0], [-0.75, 0.0], [-0.6, 0.8], [-0.6, -0.8],
+        [1.0 + 10.0 * eps, 0.0], [1.0625, 0.0], [1.125, 0.0], [1.1875, 0.0], [0.9375, 0.8125],
+    ], dtype=np.float64) + np.array([5.0 / 64.0, 0.0])
+    xr_m = NatRows(pts_mono, None, False)
+    s_m, _, cnt_m, sp_m = nat_quad(xr_m)
+    g_m, _, _, _ = nat_graph.contacts(s_m, cnt_m, len(xr_m.span()), sp_m)
+    assert np.all(g_m.state == 0)
+
+
+def test_native_pair_voltage_symmetry_and_bottleneck_guard():
+    """Native C++20 Pair::solve exits cleanly on exact symmetry without suppressing bottlenecks."""
+    def eval_pair(adj, left_count):
+        n = len(adj)
+        csr = sparse.csr_matrix(adj, dtype=np.float64)
+        g = type("G", (), {})()
+        g.n = n
+        g.ptr = np.ascontiguousarray(csr.indptr, dtype=np.int64)
+        g.col = np.ascontiguousarray(csr.indices, dtype=np.uint16)
+        g.w = np.ascontiguousarray(csr.data, dtype=np.float64)
+        g.v = np.ones(n, dtype=np.float64)
+        labels = np.zeros(n, dtype=np.int32)
+        labels[left_count:] = 1
+        layout = _native.Arrangement(g, labels)
+        return layout.pairs([([0], [1])])[0]
+
+    # 1. Exact symmetry across 120 orders of magnitude -> residual == 0.0
+    for n_sym in (7, 11):
+        e_sym = (np.ones((2 * n_sym, 2 * n_sym), dtype=np.float64) - np.eye(2 * n_sym)) * 0.1
+        for alpha in (1e-60, 1.0, 1e60):
+            residual, conductance, _, _ = eval_pair(alpha * e_sym, n_sym)
+            assert residual == 0.0
+            assert conductance == pytest.approx(alpha * 0.1 * n_sym * n_sym, rel=1e-12, abs=0)
+
+    # 2. Near-balanced nonzero cut remains accurate and scale-invariant
+    n = 7
+    e_nb = np.ones((2 * n, 2 * n), dtype=np.float64) - np.eye(2 * n)
+    e_nb[0, n] += 1e-3
+    e_nb[n, 0] += 1e-3
+    deg = e_nb.sum(axis=1)
+    inj = np.r_[deg[:n] / deg[:n].sum(), -deg[n:] / deg[n:].sum()]
+    lap = np.diag(deg) - e_nb
+    u = np.r_[np.linalg.solve(lap[:-1, :-1], inj[:-1]), 0.0]
+    cut_nb = float(e_nb[:n, n:].sum())
+    exact_excess = cut_nb * float(inj @ u) - 1.0
+    ref_res = None
+    for alpha in (1e-60, 1.0, 1e60):
+        residual, conductance, _, _ = eval_pair(alpha * e_nb, n)
+        assert residual == pytest.approx(exact_excess, rel=1e-6, abs=0)
+        assert conductance == pytest.approx(alpha * cut_nb, rel=1e-12, abs=0)
+        if ref_res is None:
+            ref_res = residual
+        else:
+            assert residual == pytest.approx(ref_res, rel=1e-10, abs=0)
+
+    # 3. Four-node internal bottleneck paths with tiny current on zero-boundary vertices:
+    # For edge weights [w0, w1, 1] and left={0, 1, 2}, current flows:
+    # f01 = w0 / V_L, f12 = (2*w0 + w1) / V_L, V_L = 2*w0 + 2*w1 + 1,
+    # exact excess = f01^2 / w0 + f12^2 / w1.
+    for w0, w1, rtol in (
+        (2.0**-50, 1.0, 1e-9),
+        (1.0, 2.0**-25, 1e-7),
+        (2.0**-50, 2.0**-50, 1e-9),
+        (2.0**-100, 2.0**-100, 1e-9),
+        (2.0**-108, 2.0**-108, 1e-9),
+    ):
+        vl = 2.0 * w0 + 2.0 * w1 + 1.0
+        expected_excess = (w0 / vl) ** 2 / w0 + ((2.0 * w0 + w1) / vl) ** 2 / w1
+        adj = np.diag([w0, w1, 1.0], k=1)
+        adj = adj + adj.T
+        residual, conductance, _, _ = eval_pair(adj, 3)
+        assert conductance == pytest.approx(1.0, rel=1e-12, abs=0)
+        assert residual == pytest.approx(expected_excess, rel=rtol, abs=0)
+
+
+def test_native_and_python_transfer_tie_shells_parity():
+    """Native C++20 and pure-Python fallback agree on discrete tied label transfer and J(40, 2)."""
+    pytest.importorskip("numba")
+    import itertools
+    from fissure._core import Fissure as PyFissure
+
+    rng = np.random.default_rng(202)
+
+    def mk_kofn(n_rows, cols):
+        arr = np.zeros((n_rows, 20), dtype=np.float32)
+        for i in range(n_rows):
+            arr[i, rng.choice(cols, size=2, replace=False)] = 1.0
+        return arr
+
+    X_ktr = np.vstack([mk_kofn(250, np.arange(0, 10)), mk_kofn(250, np.arange(10, 20))])
+    X_kte = np.vstack([mk_kofn(60, np.arange(0, 10)), mk_kofn(60, np.arange(10, 20)), mk_kofn(80, np.arange(0, 20))])
+    m_nat = Fissure(device="cpu").fit(X_ktr)
+    m_py = PyFissure(device="cpu").fit(X_ktr)
+    assert np.array_equal(m_nat.labels_, m_py.labels_)
+    p_nat, nov_nat = m_nat.predict_proba(X_kte)
+    p_py, nov_py = m_py.predict_proba(X_kte)
+    np.testing.assert_allclose(p_nat, p_py, rtol=0.0, atol=1e-6)
+    np.testing.assert_allclose(nov_nat, nov_py, rtol=1e-12, atol=1e-12)
+
+    rows = []
+    for a, b in itertools.combinations(range(40), 2):
+        r = np.zeros(40, dtype=np.float32)
+        r[a] = 1.0
+        r[b] = 1.0
+        rows.append(r)
+    J40 = np.vstack(rows)
+    mj_nat = Fissure(device="cpu").fit(J40)
+    mj_py = PyFissure(device="cpu").fit(J40)
+    assert len(mj_nat.labels_) == len(J40)
+    assert len(mj_py.labels_) == len(J40)
+    assert mj_nat.n_clusters_ == mj_py.n_clusters_ >= 1

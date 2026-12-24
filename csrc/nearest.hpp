@@ -802,17 +802,21 @@ class Nearest : public Filter {
   Buffer<Held> state_[2];
 };
 
-// All other rows within a squared radius of each row, in ascending order.
+// All reference rows within a squared radius of each query row, in ascending order.
 class Within : public Filter {
  public:
-  // The ranking supplies the spreads; its length is not used.
+  // Self-query: excludes self (id == row). The ranking supplies the spreads; its length is not used.
   Within(const Source& points, const Ranking& want, const double* radius2, int threads)
-      : Filter(points, points, &want, 1, threads), radius2_(radius2) {}
+      : Filter(points, points, &want, 1, threads), radius2_(radius2), exclude_(nullptr), self_exclude_(true) {}
 
-  // sink(row, ids, squared distances); one call per row.
+  // General query: excludes exclude[row] if non-null (0xffffffffu excludes none).
+  Within(const Source& ref, const Source& query, const Ranking& want, const double* radius2, const u32* exclude, int threads)
+      : Filter(ref, query, &want, 1, threads), radius2_(radius2), exclude_(exclude), self_exclude_(false) {}
+
+  // sink(row, ids, squared distances); one call per query row.
   template <class Sink>
   void run(Sink&& sink) {
-    std::vector<std::vector<u16>> found(static_cast<std::size_t>(query_.n));
+    std::vector<std::vector<u32>> found(static_cast<std::size_t>(query_.n));
     struct Scratch {
       detail::Queries q;
       std::vector<double> dist;
@@ -820,33 +824,51 @@ class Within : public Filter {
     std::vector<Scratch> scratch(static_cast<std::size_t>(threads_));
     for (i64 t = 0; t < tiles_; ++t) {
       pack_references(t);
+      const i64 end = std::min(ref_.n, (first_ + count_) * kRefs);
       Pool::instance().run(blocks_, threads_, [&](i64 b, int slot) {
         Scratch& s = scratch[static_cast<std::size_t>(slot)];
         load_queries(b, s.q);
         const i64 rows = s.q.hi - s.q.lo;
+        bool ok = s.q.finite;
         for (i64 r = 0; r < rows; ++r) {
           const double own = s.q.own[0][r], reach = radius2_[s.q.index[r]];
           const double fuzz = 2.0 * kEps * static_cast<double>(ref_.d + 4) * (own + reach);
-          s.q.least[0][r] = detail::round_down(0.5 * (own - reach) - fuzz);
+          const float bar = detail::round_down(0.5 * (own - reach) - fuzz);
+          s.q.least[0][r] = bar;
+          ok = ok && reach < 1e30 && std::isfinite(bar);
         }
-        scan(s.q, 0, [&](int, i64 r, const float*, u32 mask, i64 base, float) {
-          auto& list = found[s.q.index[r]];
-          while (mask) {
-            const u32 id = reference(base + __builtin_ctz(mask));
-            mask &= mask - 1;
-            if (id != s.q.index[r]) list.push_back(static_cast<u16>(id));
+        if (!ok) {
+          for (i64 r = 0; r < rows; ++r) {
+            const u32 qi = s.q.index[r];
+            const u32 ex = self_exclude_ ? qi : (exclude_ ? exclude_[qi] : 0xffffffffu);
+            auto& list = found[qi];
+            for (i64 p = first_ * kRefs; p < end; ++p) {
+              const u32 id = reference(p);
+              if (id != ex) list.push_back(id);
+            }
           }
-        }, [] {});
+        } else {
+          scan(s.q, 0, [&](int, i64 r, const float*, u32 mask, i64 base, float) {
+            const u32 qi = s.q.index[r];
+            const u32 ex = self_exclude_ ? qi : (exclude_ ? exclude_[qi] : 0xffffffffu);
+            auto& list = found[qi];
+            while (mask) {
+              const u32 id = reference(base + __builtin_ctz(mask));
+              mask &= mask - 1;
+              if (id != ex) list.push_back(id);
+            }
+          }, [] {});
+        }
         if (t + 1 < tiles_) return;
         for (i64 r = 0; r < rows; ++r) {
           auto& list = found[s.q.index[r]];
           std::sort(list.begin(), list.end());
           s.dist.resize(list.size());
           measure(
-              0, s.q, r, static_cast<i64>(list.size()), [&](i64 p) { return static_cast<u32>(list[static_cast<std::size_t>(p)]); },
+              0, s.q, r, static_cast<i64>(list.size()), [&](i64 p) { return list[static_cast<std::size_t>(p)]; },
               [&](i64 p, double v) { s.dist[static_cast<std::size_t>(p)] = v; });
           sink(static_cast<i64>(s.q.index[r]), list, s.dist);
-          std::vector<u16>().swap(list);
+          std::vector<u32>().swap(list);
         }
       });
     }
@@ -854,6 +876,8 @@ class Within : public Filter {
 
  private:
   const double* radius2_;
+  const u32* exclude_;
+  bool self_exclude_;
 };
 
 }  // namespace fissure

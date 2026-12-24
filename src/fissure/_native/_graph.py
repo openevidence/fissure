@@ -24,26 +24,49 @@ def _prediction_width(dilation, n, pilot, dimension):
     return math.ceil(min(n - 1, mass * (n / mass) ** (inverse / (1.0 + inverse))))
 
 
+def wilkinson_tol(sites, dk):
+    """Exact Wilkinson direct-difference floating-point tie tolerance on normalized sites."""
+    gamma = (sites.shape[1] + 4) * np.finfo(np.float64).eps
+    sdk = np.sqrt(np.maximum(dk, 0.0))
+    return gamma * (2.0 * sdk * (2.0 * np.linalg.norm(sites, axis=1) + sdk) + dk)
+
+
 def contacts(sites, count, dimension, spread=None):
     """Return the contact measure and the frozen prediction scale of each site."""
     n = len(sites)
     pilot = min(n - 1, math.ceil(2.0 * math.log(n)))
+    pilot_probe = min(n - 1, pilot + 1)
     # Allocation estimate only. A wider supported width is always honoured.
-    room = min(n - 1, math.ceil(pilot * math.sqrt(pilot)))
+    room = min(n - 1, max(math.ceil(pilot * math.sqrt(pilot)), pilot_probe))
     while True:
         idx = np.empty((n, room), np.uint16)
         plain = idx if spread is None else np.empty((n, room), np.uint16)
-        radii, dilation = np.empty((n, pilot)), np.empty(1)
-        _native.call("fissure_neighbours", sites.ref, spread, room, pilot, idx, radii, plain, dilation)
+        radii, dilation = np.empty((n, pilot_probe)), np.empty(1)
+        _native.call("fissure_neighbours", sites.ref, spread, room, pilot, pilot_probe, idx, radii, plain, dilation)
         width, inverse = np.empty(n), np.empty(n)
         population, state = np.empty(n, np.int64), np.empty(n, np.int64)
-        _native.call("fissure_balance", idx, radii, n, room, pilot, float(dimension), width, population, inverse, state)
+        _native.call(
+            "fissure_balance",
+            sites.ref,
+            spread,
+            idx,
+            radii,
+            n,
+            room,
+            pilot_probe,
+            float(dimension),
+            width,
+            population,
+            inverse,
+            state,
+        )
         del radii
         columns = math.ceil(width.max())
+        probe_columns = min(n - 1, columns + 1)
         frozen = _prediction_width(float(dilation[0]), n, pilot, dimension)
-        if max(columns, frozen) <= room:
+        if max(probe_columns, frozen) <= room:
             break
-        room = max(columns, frozen)
+        room = max(probe_columns, frozen)
     rho, tau = np.empty(n), np.empty(n)
     _native.call("fissure_shell", sites.ref, plain, room, frozen, rho, tau)
     del plain
@@ -58,9 +81,11 @@ def query(reference, points, k):
     return idx, np.sqrt(d2)
 
 
-def shell(dist):
+def shell(dist, sites=None):
     """Local scale of a query from its sorted reference distances."""
     rho = dist[:, 0]
     shell2 = np.median((dist - rho[:, None]) * (dist + rho[:, None]), axis=1)
+    if sites is not None:
+        shell2 = np.where(shell2 <= wilkinson_tol(sites, rho * rho), 0.0, shell2)
     eps = np.finfo(np.float64).eps
     return rho.copy(), np.maximum(shell2, eps * (rho**2 + eps))

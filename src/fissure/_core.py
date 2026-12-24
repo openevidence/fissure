@@ -25,7 +25,14 @@ from numba import get_num_threads, njit, set_num_threads
 from scipy import sparse
 
 from ._graph import _build_graph, _contacts, graph, shell
-from ._knn import CAPACITY, query_knn, resolve_device
+from ._knn import (
+    CAPACITY,
+    _count_shells_impl,
+    _fill_shells_impl,
+    query_knn,
+    resolve_device,
+    wilkinson_tol,
+)
 from ._propose import contract, propose
 from ._stats import coarsen
 from ._support import Rows, _QR_TILE, _read, quadrature, tiles
@@ -595,6 +602,7 @@ def _pool_server_main(fd: int) -> None:
 
 
 _POOL_HANDSHAKE_TIMEOUT = 15.0
+_SHELL_NNZ_BUDGET = 1_000_000
 
 
 class _CCPoolClient:
@@ -1052,7 +1060,7 @@ class Fissure:
             eigenvalues = x.span()
             w, energy, variation, dist, clock, state = graph(sites, count, dev, len(eigenvalues), return_state=True, spread=spread)
             width = dist.shape[1]
-            rho, tau = shell(dist)
+            rho, tau = shell(dist, sites)
             n_cc, cc_ids = sparse.csgraph.connected_components(w, directed=False)
             if n_cc > 1:
                 # Exact direct-sum decomposition of a disconnected reversible
@@ -1382,7 +1390,7 @@ class Fissure:
                         frozen_knn,
                     ) = _contacts(sites, dev, len(eigenvalues), spread=spread_c)
                     width_c = frozen_knn.shape[1]
-                    rho_c, tau_c = shell(frozen_knn)
+                    rho_c, tau_c = shell(frozen_knn, sites)
                     has_starts = x.starts is not None
                     has_spread = spread_c is not None
                     worker_meta = (
@@ -1603,12 +1611,21 @@ class Fissure:
         if not self._k_ref:
             distance = np.linalg.norm(x - self._X_ref[0], axis=1)
             return np.ones((len(x), 1), np.float32), distance
-        ids, dist = query_knn(self._X_ref, x, self._k_ref, self._device_resolved_)
-        rho, width = shell(dist)
+        n_ref = len(self._X_ref)
+        k = self._k_ref
+        k_probe = min(k + 1, n_ref)
+        ids_p, dist_p = query_knn(self._X_ref, x, k_probe, self._device_resolved_)
+        ids = ids_p[:, :k]
+        dist = dist_p[:, :k]
+        rho, width = shell(dist, x)
         d2 = dist * dist
+        rho2 = rho * rho
+        tol0 = wilkinson_tol(x, rho2)
+        ex = d2 - rho2[:, None]
+        ex = np.where(ex <= tol0[:, None], 0.0, ex)
         floor2 = self._rho_ref[ids] ** 2
         shell2 = self._tau2_ref[ids]
-        local = (d2 - rho[:, None]**2) / width[:, None]
+        local = ex / width[:, None]
         reference = np.maximum(0.0, d2 - floor2) / shell2
         score = np.log(self._counts_ref[ids]) - 0.5 * (local + reference)
         # Multiply d^-2 by the common factor rho^2 before normalizing.
@@ -1622,6 +1639,76 @@ class Fissure:
         probs /= probs.sum(axis=1, keepdims=True)
         # Ratio of total query energy to the neighbours' reference energy.
         novelty = np.sqrt(d2.sum(axis=1) / (floor2 + shell2).sum(axis=1))
+        if k < n_ref:
+            dk = d2[:, k - 1]
+            tol_q = wilkinson_tol(x, dk)
+            hi_q = dk + tol_q
+            tied = np.flatnonzero(dist_p[:, k] * dist_p[:, k] <= hi_q + 2.0 * np.spacing(hi_q))
+            if len(tied):
+                x_t = np.ascontiguousarray(x[tied], dtype=np.float64)
+                dk_t = np.ascontiguousarray(dk[tied], dtype=np.float64)
+                tol_t = np.ascontiguousarray(tol_q[tied], dtype=np.float64)
+                ex_t = np.full(len(tied), -1, dtype=np.int64)
+                blocks, sp_blocks, has_sp, q_sp, ex_arr, ic, bc, _, _ = _count_shells_impl(
+                    self._X_ref, x_t, dk_t, tol_t, ex_t
+                )
+                deg_all = ic + bc
+                nt_all = len(tied)
+                nref_c = len(self._X_ref)
+                b0 = 0
+                while b0 < nt_all:
+                    acc = int(deg_all[b0])
+                    b1 = b0 + 1
+                    while b1 < nt_all and acc + int(deg_all[b1]) <= _SHELL_NNZ_BUDGET:
+                        acc += int(deg_all[b1])
+                        b1 += 1
+                    sl = slice(b0, b1)
+                    nt = b1 - b0
+                    jobs_b = min(get_num_threads(), max(1, nt // 128))
+                    step_b = (nt + jobs_b - 1) // jobs_b
+                    ip, j_ids, d2_vals, is_bnd = _fill_shells_impl(
+                        blocks, sp_blocks, has_sp, nref_c,
+                        x_t[sl], q_sp, dk_t[sl], tol_t[sl], ex_arr[sl],
+                        ic[sl], bc[sl], jobs_b, step_b,
+                    )
+                    tied_b = tied[sl]
+                    deg = np.diff(ip)
+                    row_loc = np.repeat(np.arange(nt, dtype=np.int64), deg)
+                    rem = np.maximum(0, k - ic[sl])
+                    bc_b = bc[sl]
+                    pb = np.divide(rem, bc_b, out=np.zeros(nt, dtype=np.float64), where=bc_b > 0)
+                    prob_e = np.where(is_bnd != 0, pb[row_loc], 1.0)
+                    rho_t = rho[tied_b]
+                    rho2_t = rho2[tied_b]
+                    tol0_t = tol0[tied_b]
+                    ex_e = d2_vals - rho2_t[row_loc]
+                    ex_e = np.where(ex_e <= tol0_t[row_loc], 0.0, ex_e)
+                    width_t = width[tied_b]
+                    fl2_e = self._rho_ref[j_ids] ** 2
+                    sh2_e = self._tau2_ref[j_ids]
+                    local_e = ex_e / width_t[row_loc]
+                    ref_e = np.maximum(0.0, d2_vals - fl2_e) / sh2_e
+                    score_e = np.log(self._counts_ref[j_ids]) - 0.5 * (local_e + ref_e)
+                    active_e = prob_e > 0.0
+                    s_max = np.full(nt, -np.inf, dtype=np.float64)
+                    np.maximum.at(s_max, row_loc[active_e], score_e[active_e])
+                    s_max = np.where(np.isfinite(s_max), s_max, 0.0)
+                    d_e = np.sqrt(np.maximum(d2_vals, 0.0))
+                    ratio_e = np.divide(rho_t[row_loc], d_e, out=np.ones_like(d_e), where=d_e > 0.0)
+                    score_shift = np.where(active_e, score_e - s_max[row_loc], -np.inf)
+                    weight_e = np.where(active_e, prob_e * np.exp(score_shift) * (ratio_e * ratio_e), 0.0)
+                    probs_t = np.zeros((nt, width_out), dtype=np.float64)
+                    np.add.at(probs_t, (row_loc, target[j_ids]), weight_e)
+                    w_sum = probs_t.sum(axis=1, keepdims=True)
+                    valid_w = w_sum[:, 0] > 0.0
+                    probs[tied_b[valid_w]] = probs_t[valid_w] / w_sum[valid_w]
+                    num_t = np.zeros(nt, dtype=np.float64)
+                    den_t = np.zeros(nt, dtype=np.float64)
+                    np.add.at(num_t, row_loc, prob_e * d2_vals)
+                    np.add.at(den_t, row_loc, prob_e * (fl2_e + sh2_e))
+                    valid_n = den_t > 0.0
+                    novelty[tied_b[valid_n]] = np.sqrt(num_t[valid_n] / den_t[valid_n])
+                    b0 = b1
         return probs.astype(np.float32), novelty
 
     def _vote_raw(self, raw, *, labels_ref=None, n_classes=None, fine_map=None, fine_n_classes=None):

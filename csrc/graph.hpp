@@ -133,19 +133,160 @@ inline void populations(const Mesh& mesh, i64 n, i64* population, i64* state) {
   for (i64 i = 0; i < n; ++i) state[i] = rank[label[i]];
 }
 
+inline double spacing(double x) {
+  const double ax = std::fabs(x);
+  return std::nextafter(ax, std::numeric_limits<double>::infinity()) - ax;
+}
+
+inline double wilkinson_slack(i64 d, double norm_x, double dk) {
+  const double root = std::sqrt(std::max(dk, 0.0));
+  return static_cast<double>(d + 4) * kEps * (2.0 * root * (2.0 * norm_x + root) + dk);
+}
+
 inline i64 pilot_length(i64 count) {
   return std::min<i64>(count - 1, static_cast<i64>(std::ceil(2.0 * std::log(static_cast<double>(count)))));
 }
 
+// Symmetric pilot union using closed tie-shells for rows with cutoff ties,
+// returning true if at least two vertices are universal (2-vertex-connected).
+inline bool unite_shells(const Source& sites, const double* spread, const u16* idx, i64 n, i64 stride, const i64* pilot,
+                         const std::vector<u32>& tied_rows, const std::vector<u8>& is_tied, const double* hi_bound, int threads, Mesh& mesh) {
+  const i64 nt = static_cast<i64>(tied_rows.size());
+  std::atomic<i64> universal{0};
+  for (i64 i = 0; i < n; ++i) {
+    if (!is_tied[static_cast<std::size_t>(i)] && pilot[i] >= n - 1) universal.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::vector<std::vector<u16>> tied_adj(static_cast<std::size_t>(n));
+  std::vector<u32> place;
+  std::vector<double> q_reach, q_spread;
+  // Probe a small leading batch first so universal-shell graphs exit immediately
+  // without scanning the full table, then scan remaining tied rows in one pass.
+  for (i64 c0 = 0, step = std::min<i64>(nt, 64); c0 < nt; c0 += step, step = nt - c0) {
+    if (n >= 2 && universal.load(std::memory_order_relaxed) >= 2) return true;
+    const i64 c1 = std::min(nt, c0 + step);
+    const i64 len = c1 - c0;
+    const u32* q_excl = tied_rows.data() + c0;
+    const Source q_src = select(sites, len, [&](i64 t) { return static_cast<i64>(q_excl[t]); }, place);
+    q_reach.resize(static_cast<std::size_t>(len));
+    for (i64 t = 0; t < len; ++t) q_reach[static_cast<std::size_t>(t)] = hi_bound[q_excl[t]];
+    Ranking want;
+    want.ref_spread = spread;
+    if (spread) {
+      q_spread.resize(static_cast<std::size_t>(len));
+      for (i64 t = 0; t < len; ++t) q_spread[static_cast<std::size_t>(t)] = spread[q_excl[t]];
+      want.query_spread = q_spread.data();
+    }
+    Within(sites, q_src, want, q_reach.data(), q_excl, threads).run(
+        [&](i64 r, const std::vector<u32>& id, const std::vector<double>& d2) {
+          const i64 orig = static_cast<i64>(q_excl[r]);
+          const double hi = q_reach[static_cast<std::size_t>(r)];
+          auto& adj = tied_adj[static_cast<std::size_t>(orig)];
+          adj.reserve(id.size());
+          for (std::size_t t = 0; t < id.size(); ++t) {
+            if (d2[t] <= hi) adj.push_back(static_cast<u16>(id[t]));
+          }
+          if (static_cast<i64>(adj.size()) >= n - 1) universal.fetch_add(1, std::memory_order_relaxed);
+        });
+  }
+  if (n >= 2 && universal.load(std::memory_order_relaxed) >= 2) return true;
+
+  Buffer<i64> in(n + 1);
+  for (i64 i = 0; i < n; ++i) {
+    if (is_tied[static_cast<std::size_t>(i)]) {
+      for (u16 j : tied_adj[static_cast<std::size_t>(i)]) ++in[j + 1];
+    } else {
+      for (i64 t = 0; t < pilot[i]; ++t) ++in[idx[i * stride + t] + 1];
+    }
+  }
+  for (i64 i = 0; i < n; ++i) in[i + 1] += in[i];
+  Buffer<u16> from(in[n]);
+  {
+    Buffer<i64> at(n);
+    for (i64 i = 0; i < n; ++i) at[i] = in[i];
+    for (i64 i = 0; i < n; ++i) {
+      if (is_tied[static_cast<std::size_t>(i)]) {
+        for (u16 j : tied_adj[static_cast<std::size_t>(i)]) from[at[j]++] = static_cast<u16>(i);
+      } else {
+        for (i64 t = 0; t < pilot[i]; ++t) from[at[idx[i * stride + t]]++] = static_cast<u16>(i);
+      }
+    }
+  }
+  Buffer<i64> start(n + 1);
+  for (i64 i = 0; i < n; ++i) {
+    const i64 own_len = is_tied[static_cast<std::size_t>(i)] ? static_cast<i64>(tied_adj[static_cast<std::size_t>(i)].size()) : pilot[i];
+    start[i + 1] = start[i] + own_len + in[i + 1] - in[i];
+  }
+  Buffer<u16> wide(start[n]);
+  mesh.ptr.reset(n + 1);
+  parallel_for(n, 1024, threads, [&](i64 a, i64 b, int) {
+    std::vector<u16> own;
+    for (i64 i = a; i < b; ++i) {
+      u16* end = nullptr;
+      if (is_tied[static_cast<std::size_t>(i)]) {
+        const auto& adj = tied_adj[static_cast<std::size_t>(i)];
+        end = std::set_union(adj.begin(), adj.end(), from.data() + in[i], from.data() + in[i + 1], wide.data() + start[i]);
+      } else {
+        own.assign(idx + i * stride, idx + i * stride + pilot[i]);
+        std::sort(own.begin(), own.end());
+        end = std::set_union(own.begin(), own.end(), from.data() + in[i], from.data() + in[i + 1], wide.data() + start[i]);
+      }
+      mesh.ptr[i + 1] = end - (wide.data() + start[i]);
+    }
+  });
+  for (i64 i = 0; i < n; ++i) mesh.ptr[i + 1] += mesh.ptr[i];
+  mesh.col.reset(mesh.ptr[n]);
+  parallel_for(n, 4096, threads, [&](i64 a, i64 b, int) {
+    for (i64 i = a; i < b; ++i) std::copy_n(wide.data() + start[i], mesh.ptr[i + 1] - mesh.ptr[i], mesh.col.data() + mesh.ptr[i]);
+  });
+  return false;
+}
+
 // Greatest fixed point of the population map, then the balanced contact width.
-inline void balance(const u16* idx, const double* dist, i64 n, i64 stride, i64 columns, double dimension, double* width,
-                    i64* population, double* inverse, i64* state, int threads) {
+inline void balance(const Source& sites, const double* spread, const u16* idx, const double* dist, i64 n, i64 stride, i64 dist_stride,
+                    double dimension, double* width, i64* population, double* inverse, i64* state, int threads) {
+  const i64 d = sites.d;
+  Buffer<double> norm_x(n);
+  parallel_for(n, 1024, threads, [&](i64 a, i64 b, int) {
+    std::vector<double> x(static_cast<std::size_t>(d));
+    for (i64 i = a; i < b; ++i) {
+      load_normalized(sites, i, x.data());
+      norm_x[i] = std::sqrt(squared_norm(x.data(), d));
+    }
+  });
   Buffer<i64> pilot(n);
   pilot.fill(pilot_length(n));
+  Buffer<double> hi_bound(n);
+  std::vector<u8> is_tied(static_cast<std::size_t>(n));
+  std::vector<u32> tied_rows;
   for (;;) {
-    Mesh mesh;
-    unite(idx, n, stride, pilot.data(), threads, mesh);
-    populations(mesh, n, population, state);
+    tied_rows.clear();
+    std::fill(is_tied.begin(), is_tied.end(), u8{0});
+    for (i64 i = 0; i < n; ++i) {
+      const i64 p = pilot[i];
+      if (p < dist_stride) {
+        const double* r = dist + i * dist_stride;
+        const double dk = r[p - 1] * r[p - 1];
+        const double hi = dk + wilkinson_slack(d, norm_x[i], dk);
+        if (r[p] * r[p] <= hi + 2.0 * spacing(hi)) {
+          hi_bound[i] = hi;
+          is_tied[static_cast<std::size_t>(i)] = 1;
+          tied_rows.push_back(static_cast<u32>(i));
+        }
+      }
+    }
+    if (tied_rows.empty()) {
+      Mesh mesh;
+      unite(idx, n, stride, pilot.data(), threads, mesh);
+      populations(mesh, n, population, state);
+    } else {
+      Mesh mesh;
+      if (unite_shells(sites, spread, idx, n, stride, pilot.data(), tied_rows, is_tied, hi_bound.data(), threads, mesh)) {
+        std::fill(population, population + n, n);
+        std::fill(state, state + n, i64{0});
+      } else {
+        populations(mesh, n, population, state);
+      }
+    }
     bool same = true;
     for (i64 i = 0; i < n; ++i) {
       const i64 p = pilot_length(population[i]);
@@ -163,11 +304,15 @@ inline void balance(const u16* idx, const double* dist, i64 n, i64 stride, i64 c
         dilation[i] = ambient;
         continue;
       }
-      const double* r = dist + i * columns;
+      const double* r = dist + i * dist_stride;
       const double outer = r[p - 1];
+      const double dk = outer * outer;
+      const double slack = wilkinson_slack(d, norm_x[i], dk);
       double sum = 0.0;
       if (outer > 0.0) {
-        for (i64 t = 0; t + 1 < p; ++t) sum += std::log(outer / r[t]);
+        for (i64 t = 0; t + 1 < p; ++t) {
+          if (dk - r[t] * r[t] > slack) sum += std::log(outer / r[t]);
+        }
       }
       dilation[i] = sum / static_cast<double>(p - 1);
     }
@@ -594,27 +739,32 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
   }
   Buffer<double> excess(start[n]), first(n), last(n), middle(n), slack(n);
   std::atomic<bool> ties{false};
+  const i64 d2_cap = std::min<i64>(stride, columns + 1);
   parallel_for(n, 512, threads, [&](i64 a, i64 b, int) {
     Gauge gauge(sites, sites);
-    std::vector<double> d2(static_cast<std::size_t>(columns)), x(static_cast<std::size_t>(d));
+    std::vector<double> d2(static_cast<std::size_t>(d2_cap)), x(static_cast<std::size_t>(d));
     for (i64 i = a; i < b; ++i) {
       load_normalized(sites, i, x.data());
       gauge.stand(i);
-      for (i64 t = 0; t < columns; ++t) {
+      const i64 m = sizes[i];
+      const i64 lim = std::min<i64>(stride, m + 1);
+      for (i64 t = 0; t < lim; ++t) {
         const i64 j = idx[i * stride + t];
-        if (t + 8 < columns) gauge.expect(idx[i * stride + t + 8]);
+        if (t + 8 < lim) gauge.expect(idx[i * stride + t + 8]);
         d2[static_cast<std::size_t>(t)] = gauge(j) + (spread ? spread[i] + spread[j] : 0.0);
       }
-      const i64 m = sizes[i];
       first[i] = d2[0];
       last[i] = d2[static_cast<std::size_t>(m - 1)];
       for (i64 t = 0; t < m; ++t) excess[start[i] + t] = d2[static_cast<std::size_t>(t)] - d2[0];
       middle[i] = 0.5 * ((d2[static_cast<std::size_t>((m - 1) / 2)] - d2[0]) + (d2[static_cast<std::size_t>(m / 2)] - d2[0]));
       // Forward error of a direct difference of two centred rows.
-      const double root = std::sqrt(std::max(last[i], 0.0));
-      slack[i] = static_cast<double>(d + 4) * kEps * (2.0 * root * (2.0 * std::sqrt(squared_norm(x.data(), d)) + root) + last[i]);
-      for (i64 t = 1; t < columns; ++t) {
-        if (d2[static_cast<std::size_t>(t)] - d2[static_cast<std::size_t>(t - 1)] <= slack[i]) ties.store(true, std::memory_order_relaxed);
+      slack[i] = wilkinson_slack(d, std::sqrt(squared_norm(x.data(), d)), last[i]);
+      for (i64 t = 1; t < lim; ++t) {
+        const double hi_t = d2[static_cast<std::size_t>(t - 1)] + slack[i];
+        if (d2[static_cast<std::size_t>(t)] <= hi_t + 2.0 * spacing(hi_t)) {
+          ties.store(true, std::memory_order_relaxed);
+          break;
+        }
       }
     }
   });
@@ -682,12 +832,12 @@ inline void build_contacts(const Source& sites, const double* spread, const u16*
   Buffer<double> reach(n);
   for (i64 i = 0; i < n; ++i) reach[i] = last[i] + slack[i];
   Buffer<i64> inside(n), tied(n), ptr(n + 1);
-  Within(sites, Ranking{0, spread, spread}, reach.data(), threads).run([&](i64 i, const std::vector<u16>& id, const std::vector<double>& d2) {
+  Within(sites, Ranking{0, spread, spread}, reach.data(), threads).run([&](i64 i, const std::vector<u32>& id, const std::vector<double>& d2) {
     const double lo = last[i] - slack[i], hi = last[i] + slack[i];
     for (std::size_t t = 0; t < id.size(); ++t) {
       if (!(d2[t] <= hi)) continue;
       const bool in = d2[t] < lo;
-      ids[static_cast<std::size_t>(i)].push_back(id[t]);
+      ids[static_cast<std::size_t>(i)].push_back(static_cast<u16>(id[t]));
       squares[static_cast<std::size_t>(i)].push_back(in ? d2[t] : last[i]);
       ++(in ? inside[i] : tied[i]);
     }

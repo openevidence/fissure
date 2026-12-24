@@ -424,7 +424,7 @@ def _pack_ref_blocks(ref, ref_spread=None):
 
 
 @njit(cache=True, nogil=True)
-def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, r0, r1, ic, bc):
+def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, r0, r1, ic, bc):
     """Thread-safe SIMD-tiled count of strict-inner (< dk - tol) and boundary-tied (|d2 - dk| <= tol) neighbours."""
     nb, d, width = blocks.shape
     buf = np.empty(width, np.float64)
@@ -432,6 +432,7 @@ def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, r0
         lo = dk[r] - tol[r]
         hi = dk[r] + tol[r]
         qsp = q_sp[r] if has_sp else 0.0
+        ex = exclude[r]
         a = 0
         c = 0
         for b in range(nb):
@@ -448,8 +449,8 @@ def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, r0
                 for t in range(width):
                     df = blocks[b, h, t] - qv
                     buf[t] += df * df
-            if off <= r < off + width:
-                buf[r - off] = np.inf
+            if off <= ex < off + width:
+                buf[ex - off] = np.inf
             for t in range(lim):
                 v = buf[t]
                 if v < lo:
@@ -461,7 +462,7 @@ def _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, r0
 
 
 @njit(cache=True, nogil=True)
-def _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, indptr, r0, r1, indices, d2_vals, is_bnd):
+def _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, indptr, r0, r1, indices, d2_vals, is_bnd):
     """Thread-safe SIMD-tiled fill of exact inner and boundary-tied CSR neighbour shells."""
     nb, d, width = blocks.shape
     buf = np.empty(width, np.float64)
@@ -469,6 +470,7 @@ def _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, ind
         lo = dk[r] - tol[r]
         hi = dk[r] + tol[r]
         qsp = q_sp[r] if has_sp else 0.0
+        ex = exclude[r]
         p = indptr[r]
         for b in range(nb):
             off = b * width
@@ -484,8 +486,8 @@ def _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, ind
                 for t in range(width):
                     df = blocks[b, h, t] - qv
                     buf[t] += df * df
-            if off <= r < off + width:
-                buf[r - off] = np.inf
+            if off <= ex < off + width:
+                buf[ex - off] = np.inf
             for t in range(lim):
                 v = buf[t]
                 if v < lo:
@@ -509,40 +511,87 @@ def wilkinson_tol(sites, dk):
     return gamma * (2.0 * sdk * (2.0 * np.linalg.norm(sites, axis=1) + sdk) + dk)
 
 
-def tie_shells(sites, dk, tol, spread=None):
-    """Return exact CSR inner and Wilkinson boundary-tied neighbour shells (zero hash, CPU==CUDA)."""
-    sites = np.ascontiguousarray(sites, dtype=np.float64)
-    has_sp = spread is not None
-    sp_arr = np.ascontiguousarray(spread, dtype=np.float64) if has_sp else np.empty(0, dtype=np.float64)
-    blocks, sp_blocks = _pack_ref_blocks(sites, sp_arr if has_sp else None)
-    n = len(sites)
-    ic = np.zeros(n, dtype=np.int64)
-    bc = np.zeros(n, dtype=np.int64)
-    jobs = min(get_num_threads(), max(1, n // 128))
-    step = (n + jobs - 1) // jobs
+def _count_shells_impl(ref, query, dk, tol, exclude, ref_spread=None, query_spread=None):
+    ref = np.ascontiguousarray(ref, dtype=np.float64)
+    query = np.ascontiguousarray(query, dtype=np.float64)
+    dk = np.ascontiguousarray(dk, dtype=np.float64)
+    tol = np.ascontiguousarray(tol, dtype=np.float64)
+    exclude = np.ascontiguousarray(exclude, dtype=np.int64)
+    nq = len(query)
+    has_sp = ref_spread is not None
+    ref_sp = np.ascontiguousarray(ref_spread, dtype=np.float64) if has_sp else np.empty(0, dtype=np.float64)
+    q_sp = np.ascontiguousarray(query_spread, dtype=np.float64) if has_sp else np.empty(0, dtype=np.float64)
+    if nq == 0:
+        return None, None, has_sp, q_sp, exclude, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), 1, 0
+    blocks, sp_blocks = _pack_ref_blocks(ref, ref_sp if has_sp else None)
+    nref = len(ref)
+    ic = np.zeros(nq, dtype=np.int64)
+    bc = np.zeros(nq, dtype=np.int64)
+    jobs = min(get_num_threads(), max(1, nq // 128))
+    step = (nq + jobs - 1) // jobs
     if jobs == 1:
-        _count_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, 0, n, ic, bc)
+        _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, 0, nq, ic, bc)
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             list(pool.map(
-                lambda r0: _count_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, r0, min(n, r0 + step), ic, bc),
-                range(0, n, step),
+                lambda r0: _count_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, r0, min(nq, r0 + step), ic, bc),
+                range(0, nq, step),
             ))
-    indptr = np.zeros(n + 1, dtype=np.int64)
+    return blocks, sp_blocks, has_sp, q_sp, exclude, ic, bc, jobs, step
+
+
+def _fill_shells_impl(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, ic, bc, jobs, step):
+    nq = len(query)
+    indptr = np.zeros(nq + 1, dtype=np.int64)
     np.cumsum(ic + bc, out=indptr[1:])
-    nnz = int(indptr[n])
+    nnz = int(indptr[nq])
     indices = np.empty(nnz, dtype=np.int32)
     d2_vals = np.empty(nnz, dtype=np.float64)
     is_bnd = np.empty(nnz, dtype=np.int8)
     if jobs == 1:
-        _fill_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, indptr, 0, n, indices, d2_vals, is_bnd)
+        _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, indptr, 0, nq, indices, d2_vals, is_bnd)
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             list(pool.map(
-                lambda r0: _fill_shell_chunk(blocks, sp_blocks, has_sp, n, sites, sp_arr, dk, tol, indptr, r0, min(n, r0 + step), indices, d2_vals, is_bnd),
-                range(0, n, step),
+                lambda r0: _fill_shell_chunk(blocks, sp_blocks, has_sp, nref, query, q_sp, dk, tol, exclude, indptr, r0, min(nq, r0 + step), indices, d2_vals, is_bnd),
+                range(0, nq, step),
             ))
+    return indptr, indices, d2_vals, is_bnd
+
+
+def _tie_shells_impl(ref, query, dk, tol, exclude, ref_spread=None, query_spread=None):
+    ref = np.ascontiguousarray(ref, dtype=np.float64)
+    query = np.ascontiguousarray(query, dtype=np.float64)
+    dk = np.ascontiguousarray(dk, dtype=np.float64)
+    tol = np.ascontiguousarray(tol, dtype=np.float64)
+    if len(query) == 0:
+        return (
+            np.zeros(1, dtype=np.int64),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int8),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+        )
+    blocks, sp_blocks, has_sp, q_sp, ex_arr, ic, bc, jobs, step = _count_shells_impl(
+        ref, query, dk, tol, exclude, ref_spread=ref_spread, query_spread=query_spread
+    )
+    indptr, indices, d2_vals, is_bnd = _fill_shells_impl(
+        blocks, sp_blocks, has_sp, len(ref), query, q_sp, dk, tol, ex_arr, ic, bc, jobs, step
+    )
     return indptr, indices, d2_vals, is_bnd, ic, bc
+
+
+def tie_shells(sites, dk, tol, spread=None):
+    """Return exact CSR inner and Wilkinson boundary-tied self-neighbour shells (zero hash, CPU==CUDA)."""
+    exclude = np.arange(len(sites), dtype=np.int64)
+    return _tie_shells_impl(sites, sites, dk, tol, exclude, ref_spread=spread, query_spread=spread)
+
+
+def query_tie_shells(ref, query, dk, tol):
+    """Return exact CSR inner and Wilkinson boundary-tied query-to-reference shells (zero hash, CPU==CUDA)."""
+    exclude = np.full(len(query), -1, dtype=np.int64)
+    return _tie_shells_impl(ref, query, dk, tol, exclude, ref_spread=None, query_spread=None)
 
 
 def _rank(ref, query, k, device, exclude_self, spread=None):

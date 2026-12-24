@@ -337,20 +337,26 @@ class Pair {
     auto put = [](std::array<double, kSums>& to, double a, double b, double c) { to[0] = a, to[1] = b, to[2] = c; };
     const std::array<double, 2> heat = heat_;
 
+    const double sym_tol = 8.0 * std::sqrt(static_cast<double>(n_)) * kEps;
     each(me, [&](const Segment& e, i64 q) {
-      double size = 0.0;
+      double nonzero = 0.0;
       for (i64 i = e.lo; i < e.hi; ++i) {
-        const double in = inverse[i] * current_[i], out = inverse[i] * boundary_[i];
-        r[i] = in - out;
-        size += in * in + out * out;
+        const double diff = current_[i] - boundary_[i];
+        if (std::fabs(diff) > sym_tol * (std::fabs(current_[i]) + std::fabs(boundary_[i]))) nonzero = 1.0;
+        r[i] = inverse[i] * diff;
       }
-      put(sums_[0][static_cast<std::size_t>(q)], dot(root + e.lo, r + e.lo, e.hi - e.lo), dot(column + e.lo, root + e.lo, e.hi - e.lo), size);
+      sums_[0][static_cast<std::size_t>(q)] = {
+          dot(root + e.lo, r + e.lo, e.hi - e.lo),
+          dot(column + e.lo, root + e.lo, e.hi - e.lo),
+          dot(r + e.lo, r + e.lo, e.hi - e.lo),
+          nonzero,
+          0.0,
+      };
     });
     me.barrier.wait();
     // Along the null direction of one side, sqrt(d_i / D), a vector has the
     // component (sum of root * vector) / D times root.
     const std::array<double, 2> excess = by_side(0, 0), null_column = by_side(0, 1);
-    const double size = over_all(0, 2);
     each(me, [&](const Segment& e, i64 q) {
       const double c = excess[static_cast<std::size_t>(e.side)] / heat[static_cast<std::size_t>(e.side)];
       for (i64 i = e.lo; i < e.hi; ++i) {
@@ -361,10 +367,9 @@ class Pair {
     });
     me.barrier.wait();
     double rr = over_all(1, 0);
-    // The right side is a difference, known to the rounding of its two terms.
-    // Between single sites it vanishes: all the resistance is their contact.
-    const double tolerance = kEps * std::max(rr, kEps * size);
-    double rho = rr + correct(1, 1, t, y);  // energy of the corrected residual
+    const double raw_rr = over_all(0, 2);
+    const bool sym_zero = (over_all(0, 3) == 0.0) || (rr <= static_cast<double>(n_) * kEps * kEps * raw_rr);
+    const double tolerance = kEps * rr;
     auto advance = [&](double keep, const std::array<double, 2>& drift) {
       each(me, [&](const Segment& e, i64) {
         const double c = drift[static_cast<std::size_t>(e.side)] / heat[static_cast<std::size_t>(e.side)], lift = y[static_cast<std::size_t>(e.piece)];
@@ -377,45 +382,48 @@ class Pair {
       });
       me.barrier.wait();
     };
-    advance(0.0, {0.0, 0.0});
 
     double value = 0.0;
-    while (rr > tolerance) {
-      each(me, [&](const Segment& e, i64 q) {
-        for (i64 i = e.lo; i < e.hi; ++i) {
-          const i64 at = g_.ptr[e.base + i];
-          s[i] = p[i] - inverse[i] * gather_dot(g_.energy.data() + at, g_.col.data() + at, wide, g_.ptr[e.base + i + 1] - at);
-        }
-        put(sums_[0][static_cast<std::size_t>(q)], dot(column + e.lo, p + e.lo, e.hi - e.lo), dot(p + e.lo, s + e.lo, e.hi - e.lo), dot(root + e.lo, s + e.lo, e.hi - e.lo));
-      });
-      me.barrier.wait();
-      const double along = over_all(0, 0);
-      // p has no component along the null directions, so projecting the
-      // product leaves its energy unchanged.
-      const double curvature = over_all(0, 1) - along * along;
-      const std::array<double, 2> leak = by_side(0, 2);
-      if (!(curvature > 0.0)) {
-        if (!me.rank) lost_ = true;
+    if (!sym_zero) {
+      double rho = rr + correct(1, 1, t, y);  // energy of the corrected residual
+      advance(0.0, {0.0, 0.0});
+      while (rr > tolerance) {
+        each(me, [&](const Segment& e, i64 q) {
+          for (i64 i = e.lo; i < e.hi; ++i) {
+            const i64 at = g_.ptr[e.base + i];
+            s[i] = p[i] - inverse[i] * gather_dot(g_.energy.data() + at, g_.col.data() + at, wide, g_.ptr[e.base + i + 1] - at);
+          }
+          put(sums_[0][static_cast<std::size_t>(q)], dot(column + e.lo, p + e.lo, e.hi - e.lo), dot(p + e.lo, s + e.lo, e.hi - e.lo), dot(root + e.lo, s + e.lo, e.hi - e.lo));
+        });
         me.barrier.wait();
-        break;
-      }
-      const double step = rho / curvature;
-      each(me, [&](const Segment& e, i64 q) {
-        const std::size_t h = static_cast<std::size_t>(e.side);
-        const double c = (leak[h] - along * null_column[h]) / heat[h];
-        for (i64 i = e.lo; i < e.hi; ++i) {
-          x[i] += step * p[i];
-          r[i] -= step * (s[i] - column[i] * along - root[i] * c);
+        const double along = over_all(0, 0);
+        // p has no component along the null directions, so projecting the
+        // product leaves its energy unchanged.
+        const double curvature = over_all(0, 1) - along * along;
+        const std::array<double, 2> leak = by_side(0, 2);
+        if (!(curvature > 0.0)) {
+          if (!me.rank) lost_ = true;
+          me.barrier.wait();
+          break;
         }
-        put(sums_[1][static_cast<std::size_t>(q)], dot(r + e.lo, r + e.lo, e.hi - e.lo), dot(root + e.lo, r + e.lo, e.hi - e.lo), 0.0);
-      });
-      me.barrier.wait();
-      const std::array<double, 2> drift = by_side(1, 1);
-      value += conductance_ * step * rho;
-      rr = over_all(1, 0) - drift[0] * drift[0] / heat[0] - drift[1] * drift[1] / heat[1];
-      const double energy = rr + correct(1, 1, t, y);
-      advance(energy / rho, drift);
-      rho = energy;
+        const double step = rho / curvature;
+        each(me, [&](const Segment& e, i64 q) {
+          const std::size_t h = static_cast<std::size_t>(e.side);
+          const double c = (leak[h] - along * null_column[h]) / heat[h];
+          for (i64 i = e.lo; i < e.hi; ++i) {
+            x[i] += step * p[i];
+            r[i] -= step * (s[i] - column[i] * along - root[i] * c);
+          }
+          put(sums_[1][static_cast<std::size_t>(q)], dot(r + e.lo, r + e.lo, e.hi - e.lo), dot(root + e.lo, r + e.lo, e.hi - e.lo), 0.0);
+        });
+        me.barrier.wait();
+        const std::array<double, 2> drift = by_side(1, 1);
+        value += conductance_ * step * rho;
+        rr = over_all(1, 0) - drift[0] * drift[0] / heat[0] - drift[1] * drift[1] / heat[1];
+        const double energy = rr + correct(1, 1, t, y);
+        advance(energy / rho, drift);
+        rho = energy;
+      }
     }
     // Voltages in units of 1 / C; one global constant is free.
     each(me, [&](const Segment& e, i64 q) {

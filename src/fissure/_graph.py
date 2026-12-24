@@ -276,11 +276,21 @@ def _build_graph(x, count, idx, dist, width, population, inverse, state, frozen,
     n, k = idx.shape
     rows = np.arange(n)
     sizes = np.ceil(width).astype(np.int64)
+    max_sz = int(sizes.max())
     d2 = dist * dist
     dk = d2[rows, sizes - 1]
     tol = wilkinson_tol(x, dk)
     if has_ties is None:
-        has_ties = bool(k > 1 and np.any(np.diff(d2, axis=1) <= tol[:, None]))
+        if k > 1:
+            hi_adj = d2[:, :-1] + tol[:, None]
+            has_ties = bool(
+                np.any(
+                    (d2[:, 1:] <= hi_adj + 2.0 * np.spacing(hi_adj))
+                    & (np.arange(k - 1)[None, :] < sizes[:, None])
+                )
+            )
+        else:
+            has_ties = False
     if has_ties:
         ip, ids, d2_vals, is_bnd, ic, bc = tie_shells(x, dk, tol, spread=spread)
         d0 = d2[:, 0]
@@ -292,18 +302,20 @@ def _build_graph(x, count, idx, dist, width, population, inverse, state, frozen,
         H_val, K_val, P_val = _shell_weights(ip, d2_vals, is_bnd, d0, scale, tol, sizes, ic, bc)
         w = _shared_shell_union(ip, ids, H_val, K_val, P_val, is_bnd, sizes, ic, bc)
     else:
-        cap = resolution(x, count, idx[:, 0], d2[:, 0], width, population, inverse, state)
-        excess = d2 - d2[:, :1]
+        idx_u = np.ascontiguousarray(idx[:, :max_sz])
+        d2_u = d2[:, :max_sz]
+        cap = resolution(x, count, idx_u[:, 0], d2_u[:, 0], width, population, inverse, state)
+        excess = d2_u - d2_u[:, :1]
         # Exact median within each sorted prefix, not the padded rectangle.
         middle = 0.5 * (excess[rows, (sizes - 1) // 2] + excess[rows, sizes // 2])
         scale = np.minimum(middle, cap)[:, None]
         ratio = np.divide(excess, scale, out=np.where(excess == 0.0, 0.0, np.inf), where=scale > 0)
         kernel = np.exp(-0.5 * ratio)
-        inactive = np.arange(k)[None, :] >= sizes[:, None]
+        inactive = np.arange(max_sz)[None, :] >= sizes[:, None]
         kernel[inactive] = 0.0
-        shared = _shared(idx, kernel)
+        shared = _shared(idx_u, kernel)
         shared[inactive] = 0.0
-        directed = sp.csr_matrix((shared.ravel(), idx.ravel(), np.arange(n + 1) * k), shape=(n, n))
+        directed = sp.csr_matrix((shared.ravel(), idx_u.ravel(), np.arange(n + 1) * max_sz), shape=(n, n))
         w = directed.maximum(directed.T).tocsr()
         w.eliminate_zeros()
         w.sort_indices()
@@ -330,10 +342,12 @@ def graph(x, count, device, dimension, return_state=False, spread=None):
     )
 
 
-def shell(dist):
+def shell(dist, sites=None):
     """Frozen local scale for prediction; it plays no role in selecting groups."""
     rho = dist[:, 0]
     shell2 = np.median((dist - rho[:, None]) * (dist + rho[:, None]), axis=1)
+    if sites is not None:
+        shell2 = np.where(shell2 <= wilkinson_tol(sites, rho * rho), 0.0, shell2)
     # At an exact point mass, use one unit of floating point resolution.
     eps = np.finfo(np.float64).eps
     return rho.copy(), np.maximum(shell2, eps * (rho**2 + eps))

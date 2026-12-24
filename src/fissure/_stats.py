@@ -880,15 +880,26 @@ def _voltage(energy, injection, n):
         x[n:] -= second * _dot(second, x[n:])
         return x
 
-    in_term = inv * injection
-    out_term = inv * boundary
-    size = _dot(in_term, in_term) + _dot(out_term, out_term)
-    r = project(in_term - out_term)
+    diff = injection - boundary
+    eps = np.finfo(float).eps
+    # Exact-symmetry cuts satisfy injection == boundary up to float64 summation
+    # roundoff at every vertex. Check componentwise before scaling so tiny
+    # genuine currents at zero-boundary nodes are never suppressed, and keep
+    # the original relative CG stopping tolerance after initialization.
+    if np.all(np.abs(diff) <= (8.0 * math.sqrt(len(degree))) * eps * (np.abs(injection) + np.abs(boundary))):
+        voltage = np.zeros(len(degree), dtype=np.float64)
+        voltage[:n] = 1.0
+        return voltage, 0.0, conductance
+    raw = inv * diff
+    r = project(raw.copy())
     direction = r.copy()
     solution = np.zeros_like(r)
     rr = _dot(r, r)
-    eps = np.finfo(float).eps
-    tolerance = eps * max(rr, eps * size)
+    if rr <= (len(degree) * eps * eps) * _dot(raw, raw):
+        voltage = np.zeros(len(degree), dtype=np.float64)
+        voltage[:n] = 1.0
+        return voltage, 0.0, conductance
+    tolerance = eps * rr
     value = 0.0
     while rr > tolerance:
         product = direction - inv * (energy @ (inv * direction))

@@ -13,9 +13,11 @@ import numpy as np
 
 from . import _native
 from ._device import resolve_device
-from ._graph import contacts, query, shell
+from ._graph import contacts, query, shell, wilkinson_tol
 from ._stats import coarsen
 from ._support import _TILE, CAPACITY, Rows, quadrature, tiles
+
+_SHELL_NNZ_BUDGET = 1_000_000
 
 
 def _contact_order(contacts, volume):
@@ -705,12 +707,21 @@ class Fissure:
         points = _native.Source(raw if sites.origin is self._origin_ else x, None, sites.origin, sites.unit, sites.mean)
         if not self._k_ref:
             return np.ones((len(x), 1), np.float32), query(sites, points, 1)[1][:, 0]
-        ids, dist = query(sites, points, self._k_ref)
-        rho, width = shell(dist)
+        n_ref = len(sites)
+        k = self._k_ref
+        k_probe = min(k + 1, n_ref)
+        ids_p, dist_p = query(sites, points, k_probe)
+        ids = ids_p[:, :k]
+        dist = dist_p[:, :k]
+        rho, width = shell(dist, x)
         d2 = dist * dist
+        rho2 = rho * rho
+        tol0 = wilkinson_tol(x, rho2)
+        ex = d2 - rho2[:, None]
+        ex = np.where(ex <= tol0[:, None], 0.0, ex)
         floor2 = self._rho_ref[ids] ** 2
         shell2 = self._tau2_ref[ids]
-        local = (d2 - rho[:, None]**2) / width[:, None]
+        local = ex / width[:, None]
         reference = np.maximum(0.0, d2 - floor2) / shell2
         score = np.log(self._counts_ref[ids]) - 0.5 * (local + reference)
         # Multiply d^-2 by the common factor rho^2 before normalizing.
@@ -724,6 +735,42 @@ class Fissure:
         probs /= probs.sum(axis=1, keepdims=True)
         # Ratio of total query energy to the neighbours' reference energy.
         novelty = np.sqrt(d2.sum(axis=1) / (floor2 + shell2).sum(axis=1))
+        if k < n_ref:
+            dk = d2[:, k - 1]
+            tol_q = wilkinson_tol(x, dk)
+            hi_q = dk + tol_q
+            tied = np.flatnonzero(dist_p[:, k] * dist_p[:, k] <= hi_q + 2.0 * np.spacing(hi_q))
+            if len(tied):
+                rho_ref_c = np.ascontiguousarray(self._rho_ref, dtype=np.float64)
+                tau2_ref_c = np.ascontiguousarray(self._tau2_ref, dtype=np.float64)
+                counts_ref_c = np.ascontiguousarray(self._counts_ref, dtype=np.float64)
+                target_c = np.ascontiguousarray(target, dtype=np.int32)
+                chunk_q = max(1, _SHELL_NNZ_BUDGET // max(1, n_ref))
+                for b0 in range(0, len(tied), chunk_q):
+                    sl = tied[b0 : b0 + chunk_q]
+                    q_sub = points.select(sl)
+                    probs_sub = np.ascontiguousarray(probs[sl], dtype=np.float64)
+                    nov_sub = np.ascontiguousarray(novelty[sl], dtype=np.float64)
+                    _native.call(
+                        "fissure_vote_tied",
+                        sites.ref,
+                        q_sub.ref,
+                        np.ascontiguousarray(rho[sl], dtype=np.float64),
+                        np.ascontiguousarray(width[sl], dtype=np.float64),
+                        np.ascontiguousarray(dk[sl], dtype=np.float64),
+                        np.ascontiguousarray(tol_q[sl], dtype=np.float64),
+                        np.ascontiguousarray(tol0[sl], dtype=np.float64),
+                        k,
+                        rho_ref_c,
+                        tau2_ref_c,
+                        counts_ref_c,
+                        target_c,
+                        width_out,
+                        probs_sub,
+                        nov_sub,
+                    )
+                    probs[sl] = probs_sub
+                    novelty[sl] = nov_sub
         return probs.astype(np.float32), novelty
 
     def _vote_raw(self, raw, *, labels_ref=None, n_classes=None, fine_map=None, fine_n_classes=None):

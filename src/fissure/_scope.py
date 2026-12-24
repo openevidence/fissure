@@ -18,7 +18,13 @@ import scipy.sparse as sp
 from numba import njit
 from scipy.special import gammaln
 
-from ._knn import compute_knn, compute_knn_dual
+from ._knn import (
+    _count_shells_impl,
+    _fill_shells_impl,
+    compute_knn,
+    compute_knn_dual,
+    wilkinson_tol,
+)
 
 
 def _pilot(n):
@@ -84,13 +90,7 @@ def _blocks(ip, indices):
     return nodes[:written], start[:block + 1]
 
 
-def _population(idx, pilot):
-    n = len(idx)
-    use = np.arange(idx.shape[1])[None, :] < pilot[:, None]
-    ptr = np.r_[0, np.cumsum(pilot)]
-    directed = sp.csr_matrix((np.ones(ptr[-1], np.int8), idx[use], ptr), shape=(n, n))
-    mesh = directed.maximum(directed.T).tocsr()
-    mesh.sort_indices()
+def _blocks_to_population(n, mesh):
     rows, start = _blocks(mesh.indptr, mesh.indices)
     sizes = np.diff(start)
     occurrences = np.repeat(sizes, sizes)
@@ -109,12 +109,82 @@ def _population(idx, pilot):
     return population, np.unique(label, return_inverse=True)[1]
 
 
-def _balance(idx, dist, dimension):
+def _population(idx, pilot):
     n = len(idx)
+    use = np.arange(idx.shape[1])[None, :] < pilot[:, None]
+    ptr = np.r_[0, np.cumsum(pilot)]
+    directed = sp.csr_matrix((np.ones(ptr[-1], np.int8), idx[use], ptr), shape=(n, n))
+    mesh = directed.maximum(directed.T).tocsr()
+    mesh.sort_indices()
+    return _blocks_to_population(n, mesh)
+
+
+def _population_shells(idx, pilot, sites, dk, tol, tied_mask, spread=None):
+    """Exact closed tie-shell pilot union, scanning only rows with cutoff ties."""
+    n = len(sites)
+    tied_rows = np.flatnonzero(tied_mask)
+    nt = len(tied_rows)
+    if nt == 0:
+        return _population(idx, pilot)
+    sites_c = np.ascontiguousarray(sites, dtype=np.float64)
+    q_sites = sites_c if nt == n else np.ascontiguousarray(sites_c[tied_rows], dtype=np.float64)
+    q_dk = np.ascontiguousarray(dk[tied_rows], dtype=np.float64)
+    q_tol = np.ascontiguousarray(tol[tied_rows], dtype=np.float64)
+    q_sp = None if spread is None else np.ascontiguousarray(spread[tied_rows], dtype=np.float64)
+    blocks, sp_blocks, has_sp, q_sp_arr, ex_arr, ic_t, bc_t, jobs, step = _count_shells_impl(
+        sites_c, q_sites, q_dk, q_tol, tied_rows, ref_spread=spread, query_spread=q_sp
+    )
+    # Any simple graph on n >= 2 vertices with at least two universal vertices
+    # (adjacent to all n - 1 other vertices) is 2-vertex-connected.
+    deg = pilot.copy()
+    deg[tied_rows] = ic_t + bc_t
+    if n >= 2 and int(np.count_nonzero(deg >= n - 1)) >= 2:
+        return np.full(n, n, np.int64), np.zeros(n, np.int64)
+    ip_t, ids_t, _, _ = _fill_shells_impl(
+        blocks, sp_blocks, has_sp, n, q_sites, q_sp_arr, q_dk, q_tol, ex_arr, ic_t, bc_t, jobs, step
+    )
+    if nt == n:
+        directed = sp.csr_matrix((np.ones(len(ids_t), np.int8), ids_t, ip_t), shape=(n, n))
+    else:
+        pilot_u = np.where(tied_mask, 0, pilot)
+        use_u = np.arange(idx.shape[1])[None, :] < pilot_u[:, None]
+        r_u = np.repeat(np.arange(n, dtype=np.int32), pilot_u)
+        c_u = idx[use_u]
+        r_t = np.repeat(tied_rows.astype(np.int32), np.diff(ip_t))
+        r_all = np.concatenate((r_u, r_t))
+        c_all = np.concatenate((c_u, ids_t))
+        directed = sp.csr_matrix((np.ones(len(r_all), np.int8), (r_all, c_all)), shape=(n, n))
+    mesh = directed.maximum(directed.T).tocsr()
+    mesh.sort_indices()
+    return _blocks_to_population(n, mesh)
+
+
+def _balance(idx, dist, dimension, sites=None, spread=None):
+    n, k_avail = idx.shape
+    rows = np.arange(n)
+    d2 = dist * dist
     count = np.full(n, n, np.int64)
     pilot = _pilot(count)
     while True:
-        count, state = _population(idx, pilot)
+        tied_mask = None
+        if sites is not None:
+            dk_p = d2[rows, pilot - 1]
+            tol_p = wilkinson_tol(sites, dk_p)
+            has_next = pilot < k_avail
+            if np.any(has_next):
+                tied_mask = np.zeros(n, dtype=bool)
+                r_chk = rows[has_next]
+                p_chk = pilot[has_next]
+                # Match _count_shell_chunk's rounded upper bound (dk + tol) plus
+                # 2 ULP for sqrt/square round-trips so partial and full scans agree.
+                hi_chk = dk_p[has_next] + tol_p[has_next]
+                tied_mask[has_next] = d2[r_chk, p_chk] <= hi_chk + 2.0 * np.spacing(hi_chk)
+                if not np.any(tied_mask):
+                    tied_mask = None
+        if tied_mask is not None:
+            count, state = _population_shells(idx, pilot, sites, dk_p, tol_p, tied_mask, spread=spread)
+        else:
+            count, state = _population(idx, pilot)
         updated = _pilot(count)
         if np.array_equal(updated, pilot):
             break
@@ -122,12 +192,16 @@ def _balance(idx, dist, dimension):
     # Average log radius ratios within a support state. A zero interior
     # radius below a positive pilot radius has infinite log ratio; equal
     # zero radii are tied. A one-neighbor pilot is exhaustive.
-    i = np.arange(n)
     ambient = 1.0 / dimension
-    mask = np.arange(idx.shape[1])[None, :] < pilot[:, None] - 1
-    outer = dist[i, pilot - 1, None]
+    mask = np.arange(k_avail)[None, :] < pilot[:, None] - 1
+    outer = dist[rows, pilot - 1, None]
+    active = mask & (outer > 0)
+    if sites is not None:
+        dk_f = d2[rows, pilot - 1]
+        tol_f = wilkinson_tol(sites, dk_f)
+        active = active & ((dk_f[:, None] - d2) > tol_f[:, None])
     with np.errstate(divide="ignore", over="ignore"):
-        ratio = np.divide(outer, dist, out=np.ones_like(dist), where=mask & (outer > 0))
+        ratio = np.divide(outer, dist, out=np.ones_like(dist), where=active)
     log_sum = np.log(ratio).sum(axis=1)
     dilation = np.divide(log_sum, pilot - 1, out=np.full(n, ambient), where=pilot > 1)
     mean = np.bincount(state, weights=dilation) / np.bincount(state)
@@ -143,31 +217,38 @@ def contacts(sites, device, dimension, shell_width, spread=None):
     """Retrieve exact prefixes for both graph contact and frozen prediction."""
     n = len(sites)
     pilot = int(_pilot(n))
+    pilot_probe = min(n - 1, pilot + 1)
     # Allocation estimate only. A wider supported width is always honored.
-    capacity = min(n - 1, math.ceil(pilot * math.sqrt(pilot)))
+    capacity = min(n - 1, max(math.ceil(pilot * math.sqrt(pilot)), pilot_probe))
     # Query interpolation is a different task. Keep the original pooled
     # reference width, Euclidean distances and serialization contract exactly
     # so query distances (measured without within-site spread) match frozen radii.
     if spread is None:
         idx, dist = compute_knn(sites, capacity, device, spread=None)
-        width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
+        width, population, inverse, state = _balance(
+            idx[:, :pilot_probe], dist[:, :pilot_probe], dimension, sites=sites, spread=None
+        )
         graph_width = math.ceil(width.max())
+        probe_width = min(n - 1, graph_width + 1)
         prediction = math.ceil(shell_width(dist, pilot, dimension)[0])
-        needed = max(prediction, graph_width)
+        needed = max(prediction, probe_width)
         if needed > capacity:
             idx, dist = compute_knn(sites, needed, device, spread=None)
         frozen = dist[:, :prediction].copy()
     else:
         (idx, dist), (_, raw_dist) = compute_knn_dual(sites, capacity, device, spread=spread)
-        width, population, inverse, state = _balance(idx[:, :pilot], dist[:, :pilot], dimension)
+        width, population, inverse, state = _balance(
+            idx[:, :pilot_probe], dist[:, :pilot_probe], dimension, sites=sites, spread=spread
+        )
         graph_width = math.ceil(width.max())
-        if graph_width > capacity:
-            idx, dist = compute_knn(sites, graph_width, device, spread=spread)
+        probe_width = min(n - 1, graph_width + 1)
+        if probe_width > capacity:
+            idx, dist = compute_knn(sites, probe_width, device, spread=spread)
         prediction = math.ceil(shell_width(raw_dist, pilot, dimension)[0])
         if prediction > capacity:
             _, raw_dist = compute_knn(sites, prediction, device, spread=None)
         frozen = raw_dist[:, :prediction].copy()
-    return (np.ascontiguousarray(idx[:, :graph_width]), dist[:, :graph_width],
+    return (np.ascontiguousarray(idx[:, :probe_width]), dist[:, :probe_width],
             width, population, inverse, state, frozen)
 
 
