@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.18.0] - 2026-12-26
+
+### Added
+- **Hard-bounded billion-row disk-backed storage:** Adds external key-run canonical ordering (`disk_order`), bit-packed `AtomMap` duplicate run indices, per-page canonical lookup tables, 1-byte `PilotChart` labels, disk-spilled `_ComponentRows` component membership and label assembly, an explicit 2^31 row-limit check, and cgroup-aware paged-child concurrency bounds so 40M × 50 connected (48.4 s, 3.07 GiB peak host RAM) and 150M × 50 40-class grouped (1,054 s, exact K = 40, ARI = 1.000, 6.87 GiB peak host RAM) memory-mapped tables fit cleanly inside a hard 8.0 GiB memory limit on a single L4 GPU.
+
+### Changed
+- **Up to 2.4× faster high-dimensional coarsening (100% bit-exact parity):** Caches the subspace `RightFactor` once per table, pre-lifts the contrast basis once per background, caches per-block projected scatter charts updated algebraically via the parallel-axis theorem on merge, and caches packed `RightFactor` handles on held dense scatter blocks with fine-grained parallel inner products. Speeds up 10,000 × 512 2-hot L4 fits 2.36× (435.3 s → 184.1 s mean across 6 seeds; seed 0: 370.7 s → 152.1 s), 3-hot CPU fits from 10.4 s to 8.2 s, and 5-hot CPU fits from 40.3 s to 31.9 s while maintaining 17/17 Open-17 and 9/9 real-atlas bit-identical SHA-256 parity (Open-17 rare F1: 0.573 overall — 0.2% FACS 0.876, 0.5% FACS 0.965, PBMC 68k 0.414, Drosophila 57k 0.372, Mouse retina 0.236; zero per-dataset drops vs. v0.17.0).
+- **Exact upper-tail quantile symmetry and hardened tests:** Evaluates `normal_quantile` symmetrically across p and 1 - p in `csrc/sweep.hpp`, adds rank-deficient cache-parity and copula tail-symmetry tests, strengthens the 0.24% multi-lineage rare-spike and projected-axes singleton tests, and refreshes `benchmarks/final_scorecard.json` CPU wall times and human heart 99%-subsample K ranges (42–46).
+
 ## [0.17.0] - 2026-12-26
 
 ### Added

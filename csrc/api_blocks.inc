@@ -118,16 +118,26 @@ extern "C" int fissure_cached_line(const Measure* m, const Block* a, const Block
 // directions X (r x d), toward = v A and v B for one more direction v, and
 // their inner product. When both matrices are at hand, `deviation` is the
 // squared norm of A + B less its mean diagonal; otherwise it is negative.
+extern "C" int fissure_block_chart(const Measure* m, const Block* b, const double* directions, const void* upright, const void* lifted_upright,
+                                   i64 r, double* chart, int threads) {
+  return guard([&] {
+    std::fill(chart, chart + r * r, 0.0);
+    if (!r) return;
+    const Loader load(*m, threads, false);
+    const i64 d = m->dimension();
+    add_projected(load, *b, directions, *static_cast<const RightFactor*>(upright), r, d, chart, threads,
+                  static_cast<const RightFactor*>(lifted_upright));
+  });
+}
 extern "C" int fissure_meet(const Measure* m, const Block* a, const Block* b, const double* directions, const void* upright, i64 r,
                             const double* v, double trace, double* chart, double* toward, double* shared, double* deviation, int threads) {
   return guard([&] {
     const Loader load(*m, threads, !a->dense != !b->dense);  // one matrix: rows of the other on its axes
     const i64 d = m->dimension();
-    const RightFactor& right = *static_cast<const RightFactor*>(upright);
-    std::fill(chart, chart + r * r, 0.0);
+    if (r) std::fill(chart, chart + r * r, 0.0);
     int at = 0;
     for (const Block* one : {a, b}) {
-      if (r) add_projected(load, *one, directions, right, r, d, chart, threads);
+      if (r) add_projected(load, *one, directions, *static_cast<const RightFactor*>(upright), r, d, chart, threads);
       act(load, *one, v, 1, d, toward + d * at++, threads);
     }
     *shared = inner(load, *a, *b, d, threads);

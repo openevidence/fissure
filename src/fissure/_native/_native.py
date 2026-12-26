@@ -69,17 +69,18 @@ class _Source(ctypes.Structure):
 class Measure(ctypes.Structure):
     """The rows of a source in canonical order, optionally on some axes."""
 
-    _fields_ = [("source", c_void_p), ("order", c_void_p), ("n", c_int64), ("axes", c_void_p), ("rank", c_int64), ("pages", c_void_p)]
+    _fields_ = [("source", c_void_p), ("order", c_void_p), ("n", c_int64), ("axes", c_void_p), ("rank", c_int64), ("pages", c_void_p), ("turned", c_void_p)]
 
     def __init__(self, source, order=None, axes=None):
-        super().__init__(ctypes.addressof(source._c), _at(order), len(source), _at(axes), 0 if axes is None else axes.shape[1])
-        self._keep = source, order, axes
+        turned = Upright(axes) if axes is not None else None
+        super().__init__(ctypes.addressof(source._c), _at(order), len(source), _at(axes), 0 if axes is None else axes.shape[1], None, None if turned is None else turned.handle)
+        self._keep = source, order, axes, turned
 
 
 class Block(ctypes.Structure):
     """Rows of a measure by position, their mean and, when at hand, their scatter matrix."""
 
-    _fields_ = [("rows", c_void_p), ("count", c_int64), ("mean", c_void_p), ("dense", c_void_p)]
+    _fields_ = [("rows", c_void_p), ("count", c_int64), ("mean", c_void_p), ("dense", c_void_p), ("dense_factor", c_void_p)]
 
 
 def _quota():
@@ -377,6 +378,22 @@ class RowStore:
 
     def __del__(self):
         self.close()
+
+
+def frozen(vector):
+    """Publish a read-only temporary view only after writing every byte."""
+    with tempfile.TemporaryFile() as file:
+        serial("fissure_save", file.fileno(), 0, vector.nbytes, vector)
+        if os.fstat(file.fileno()).st_size != vector.nbytes:
+            raise RuntimeError("Incomplete permutation store.")
+        return np.memmap(file, dtype=vector.dtype, mode="r", shape=vector.shape)
+
+
+def retire_index(vector):
+    """Release a processed portion of a fit-private, read-only index."""
+    if not (isinstance(vector, np.memmap) and vector.mode == "r" and vector.flags.c_contiguous):
+        raise ValueError("Expected a read-only file index.")
+    serial("fissure_retire_index", vector, vector.nbytes)
 
 
 class BlockStore:

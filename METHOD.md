@@ -566,3 +566,14 @@ Coarsening runs the exact same analytical interface test in two phases: first wi
 $$p_{\mathrm{dest}}(i, j) = \min\!\left(1,\; \frac{2 Q_{ij}}{\mathrm{ext}_i + \mathrm{ext}_j}\right),$$
 
 which equals $1$ for any two halves of an isolated homogeneous population while cancelling shared-clade translation inflation between distinct rare subtypes abutting a multi-neighbor hub.
+
+---
+
+## v0.18.0 Engineering Additions: Projected-Chart & Dense-Factor Caching and Hard-Bounded Billion-Row Storage
+
+1. **Bit-exact coarsening caches (`csrc/blocks.hpp`, `csrc/api_blocks.inc`, `src/fissure/_native/_stats.py`, `_support.py`):**
+   - For rank-deficient high-dimensional matrices ($r < d$), `Measure` packs the subspace projection factor `RightFactor(axes)` once per table, `_Background` pre-lifts the contrast basis $V_0$ into ambient columns once (`lifted_upright`), and each block caches its projected scatter $C_b = V_0 A_b V_0^T$ (memory-bounded by the 256 MiB hold budget), updating merged unions algebraically via the parallel-axis identity $C_{A \cup B} = C_A + C_B + w (V_0 \Delta)(V_0 \Delta)^T$.
+   - Held dense scatter matrices lazily cache their packed `RightFactor(dense)` once per block and parallelize sparse-against-dense inner products with dimension-aware granularity.
+   - `normal_quantile` in `csrc/sweep.hpp` evaluates both tails symmetrically through $\min(p, 1-p)$ with one Halley step on $\operatorname{erfc}$.
+2. **Spilled billion-row storage (`csrc/pages.hpp`, `csrc/rows.hpp`, `csrc/cover.hpp`, `src/fissure/_native/_core.py`, `_support.py`):**
+   - External key-run sorting (`disk_keys` / `disk_order`), bit-packed `AtomMap` run indices, separated per-page canonical lookup tables, 1-byte `PilotChart` labels for $\le 256$ charts, spilled `_ComponentRows` membership and label assembly, an explicit $n < 2^{31}$ row guard, and cgroup-aware paged-child concurrency bounds (`3 × RowStore.capacity` per spilled child, capped at half of available memory) keep end-to-end memory bounded inside a hard 8 GiB limit on 40M–150M+ mapped tables without altering the mathematical estimator.

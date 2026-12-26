@@ -393,7 +393,7 @@
       "k_pred": 9,
       "nmi": 0.6653,
       "noise_frac": 0.0,
-      "time_s": 2.99,
+      "time_s": 6.24,
       "macro_f1": 0.6097
     },
     "heart_60k": {
@@ -403,7 +403,7 @@
       "nmi": 0.5734,
       "noise_frac": 0.0,
       "rare_f1": 0.2764,
-      "time_s": 3.24,
+      "time_s": 6.29,
       "macro_f1": 0.2853
     },
     "hierarchical_tree_30k": {
@@ -424,7 +424,7 @@
       "nmi": 0.8435,
       "noise_frac": 0.0,
       "rare_f1": 0.7283,
-      "time_s": 0.96,
+      "time_s": 1.95,
       "macro_f1": 0.7525
     },
     "immune_33k": {
@@ -434,7 +434,7 @@
       "nmi": 0.6931,
       "noise_frac": 0.0,
       "rare_f1": 0.7273,
-      "time_s": 1.3,
+      "time_s": 1.99,
       "macro_f1": 0.594
     },
     "mnist_70k": {
@@ -443,7 +443,7 @@
       "k_pred": 11,
       "nmi": 0.9011,
       "noise_frac": 0.0,
-      "time_s": 3.02,
+      "time_s": 5.1,
       "macro_f1": 0.9589
     },
     "multiscale_imbalanced_40k": {
@@ -799,9 +799,9 @@
       "min_k": 8
     },
     "heart_60k": {
-      "max_k": 40,
+      "max_k": 46,
       "median_ari": 0.1623,
-      "min_k": 38
+      "min_k": 42
     },
     "human_lung": {
       "max_k": 37,
@@ -841,9 +841,9 @@
   },
   "subsample_stability_99pct_10x": {
     "heart_60k": {
-      "max_k": 40,
+      "max_k": 46,
       "median_ari": 0.1623,
-      "min_k": 38
+      "min_k": 42
     },
     "human_lung": {
       "max_k": 37,
@@ -876,7 +876,7 @@
       "min_k": 8
     }
   },
-  "version": "0.17.0",
+  "version": "0.18.0",
   "open17_v0170": {
     "composite": 0.783219,
     "mean_ari": 0.75698,

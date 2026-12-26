@@ -153,11 +153,12 @@ extern "C" int fissure_partition(i64 n, const u16* owner, const i32* component, 
     for (i64 i = 0; i < n; ++i) item[at[static_cast<std::size_t>(component[owner[i]])]++] = static_cast<u32>(i);
   });
 }
-// Lowest value among the listed rows of every site; value[t] belongs to rows[t].
+// Lowest value among the listed rows of every site. A null index means
+// owner is already ordered by component, just like value.
 extern "C" int fissure_least(i64 n, const u32* rows, const u16* owner, const i32* value, i32* least) {
   return guard([&] {
     for (i64 t = 0; t < n; ++t) {
-      i32& own = least[owner[rows[t]]];
+      i32& own = least[owner[rows ? rows[t] : t]];
       own = std::min(own, value[t]);
     }
   });

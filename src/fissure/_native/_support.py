@@ -55,15 +55,30 @@ class Rows:
         digits = np.empty((d, 4), np.int64)
         self._row_kernel("totals", source.ref, digits)
         source.relocate(origin, unit, _exact_mean(digits, n))
+        if n >= _native.OWN:
+            raise ValueError(f"FISSURE native storage supports up to {_native.OWN - 1:,} rows (got {n:,}).")
         self.order = np.empty(n, np.uint32)
         repeated = np.empty(n, np.uint8)
-        self._row_kernel("order", source.ref, self.order, repeated)
-        if self.store is not None:
-            self._row_kernel("arrange", source.ref, self.order)
-        self.starts = np.flatnonzero(repeated == 0) if repeated.any() else None
+        if self.store is not None and self.order.nbytes > _native.RowStore.capacity:
+            _native.call("fissure_spilled_order", source.ref, self.order, repeated, self.store.handle)
+            self.order = _native.frozen(self.order)
+            _native.retire_index(self.order)
+            _native.call("fissure_spilled_arrange", source.ref, self.order, self.store.handle)
+        else:
+            self._row_kernel("order", source.ref, self.order, repeated)
+            if self.store is not None:
+                self._row_kernel("arrange", source.ref, self.order)
+        self.atoms = n - int(np.count_nonzero(repeated))
+        self.starts = None
+        if self.atoms != n:
+            if self.store is None:
+                self.starts = np.flatnonzero(repeated == 0)
+            else:
+                self._row_kernel("runs", repeated, n, self.atoms)
         self.measure = _native.Measure(source, self.order)
         self.dimension = d
         self._held = {}
+        self._charts = {}
         self.projection = None
 
     def _row_kernel(self, name, *args):
@@ -113,7 +128,13 @@ class Rows:
         for entry, block in zip(table, blocks):
             held = self._held.get(id(block))
             entry.rows, entry.count, entry.mean = block.rows.ctypes.data, block.count, block.mean.ctypes.data
-            entry.dense = None if held is None else held[1].ctypes.data
+            if held is None:
+                entry.dense = entry.dense_factor = None
+            else:
+                entry.dense = held[1].ctypes.data
+                if held[2] is None:
+                    held[2] = _native.Upright(held[1])
+                entry.dense_factor = held[2].handle
         return table
 
     def moments(self, owner, labels, count):
@@ -136,14 +157,14 @@ class Rows:
             self.projection = _native.Projection(self.measure, item, count)
         rows = np.split(item, np.cumsum(count)[:-1])
         blocks = [Block(self, rows[b], mean[b], float(trace[b]), radial[b], (b,)) for b in range(k)]
-        self._held = {id(blocks[b]): (blocks[b], scatter[b]) for b in dense}
+        self._held = {id(blocks[b]): [blocks[b], scatter[b], None] for b in dense}
         return blocks
 
     def hold(self, block, matrix, busy=()):
         """Keep a scatter matrix; let go of the cheapest to form again when room is short."""
-        self._held[id(block)] = block, matrix
+        self._held[id(block)] = [block, matrix, None]
         while len(self._held) > 2 and 8 * self.dimension**2 * len(self._held) > _HELD:
-            idle = [b for b, _ in self._held.values() if b is not block and not any(b is other for other in busy)]
+            idle = [entry[0] for entry in self._held.values() if entry[0] is not block and not any(entry[0] is other for other in busy)]
             del self._held[id(min(idle, key=lambda b: b.count))]
 
     def matrix(self, block, busy=()):
@@ -166,6 +187,26 @@ class Rows:
         else:
             self._held.pop(id(left), None)
             self._held.pop(id(right), None)
+
+    def chart(self, block, axes, upright, lifted_upright=None):
+        """Cached r x r projected scatter V_0 A_b V_0^T, computed once per block."""
+        if block.chart is not None:
+            return block.chart
+        r = len(axes)
+        out = np.empty((r, r))
+        if r:
+            self._call("fissure_block_chart", self.ready(block), axes, upright.handle,
+                       None if lifted_upright is None else lifted_upright.handle, r, out)
+        # Bound total cached chart memory by _HELD, evicting smallest-count blocks first.
+        if 8 * r * r * (len(self._charts) + 1) <= _HELD:
+            block.chart = out
+            self._charts[id(block)] = block
+        return out
+
+    def drop_chart(self, *blocks):
+        for block in blocks:
+            block.chart = None
+            self._charts.pop(id(block), None)
 
     def ready(self, *blocks):
         """The same blocks for a product; from half as many rows as dimensions on, matrices are cheaper."""
@@ -226,7 +267,7 @@ class Rows:
 class Block:
     """Rows of the measure about their mean, with their third radial moment."""
 
-    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "longest")
+    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "longest", "chart")
 
     def __init__(self, source, rows, mean, trace, radial, members):
         self.source, self.rows, self.count, self.mean = source, rows, len(rows), mean
@@ -237,6 +278,7 @@ class Block:
         self.members = members
         self.square = None  # squared norm of the scatter matrix, measured when first needed
         self.longest = None
+        self.chart = None
 
     def forms(self, vectors):
         """Quadratic form of the scatter matrix for every vector."""
@@ -254,16 +296,22 @@ def quadrature(x):
     """
     n, d = x.shape
     starts, source = x.starts, x.source
-    atoms = n if starts is None else len(starts)
+    atoms = x.atoms
     owner = np.empty(n, INDEX_TYPE)
     if atoms <= CAPACITY:
+        if atoms != n and x.store is not None:
+            rows, mass = np.empty(atoms, np.uint32), np.empty(atoms, np.int64)
+            x._row_kernel("sites", x.order, n, atoms, rows, mass, owner)
+            return source.select(rows), owner, mass, None
         if starts is None:
             owner[x.order] = np.arange(n, dtype=INDEX_TYPE)
-            return source.select(x.order), owner, np.ones(n, np.int64), None
+            # The fitted site list must not retain a temporary permutation
+            # file. This index has at most one entry per graph site.
+            return source.select(np.array(x.order, copy=True)), owner, np.ones(n, np.int64), None
         mass = np.diff(np.r_[starts, n]).astype(np.int64)
         owner[x.order] = np.repeat(np.arange(atoms, dtype=INDEX_TYPE), mass)
         return source.select(x.order[starts]), owner, mass, None
-    first = x.order if starts is None else x.order[starts]
+    first = None if x.store is not None else (x.order if starts is None else x.order[starts])
     # Cells of one row stay where they are; the means of the others go to a table.
     # Matrices of other types or layouts are replaced by the table altogether.
     raw = source.raw
@@ -273,6 +321,9 @@ def quadrature(x):
     stream = x.store.handle if x.store is not None else None
     _native.call("fissure_support", source.ref, x.order, first, starts, atoms, n, math.isqrt(CAPACITY), CAPACITY, whole,
                  table, place, mass, spread, owner, stream)
+    if x.store is not None:
+        # The native support packs all stored means before any unused rows.
+        table.resize((np.count_nonzero(place >= _native.OWN), d))
     if whole:
         place, raw = place - np.uint32(_native.OWN), table
     sites = _native.Source(raw, place, source.origin, source.unit, source.mean, None if whole else table, source._c.device)

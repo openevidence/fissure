@@ -1303,6 +1303,7 @@ def coarsen(x, eigenvalues, owner, z, w, energy, variation, clock, state=None, p
         lm_fine["vol0"] = volume.copy()
         lm_fine["pi0"] = volume / volume.sum()
         lm_fine["diff0"] = lm0["diff0"][fine_to_pilot]
+        # Fine children inherit their parent pilot block nuisance variance intentionally.
         lm_fine["var0"] = lm0["var0"][fine_to_pilot]
         lm_fine["contr0"] = lm0["contr0"][fine_to_pilot]
         lm_fine["mod_of_cand"] = lm0["mod_of_cand"][fine_to_pilot]

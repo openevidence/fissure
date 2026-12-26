@@ -110,16 +110,95 @@ class CachedRanges {
 
 class RawBlocks;
 
+// A set bit marks the first row of a distinct atom in canonical order.
+// Store a cumulative count per word and a word offset per word of atoms:
+// together with the bits at most 16 bytes per 64 observations, plus ends.
+class AtomMap {
+ public:
+  void index(const u8* repeated, i64 n, i64 atoms, int threads) {
+    const i64 words = (n + 63) / 64;
+    bits_.reset(words);
+    base_.reset(words + 1);
+    hint_.reset((atoms + 63) / 64 + 1);
+    parallel_for(words, 1024, threads, [&](i64 lo, i64 hi, int) {
+      for (i64 w = lo; w < hi; ++w) {
+        u64 x = 0;
+        const i64 offset = 64 * w;
+        for (i64 i = 0; i < std::min<i64>(64, n - offset); ++i) x |= u64(!repeated[offset + i]) << i;
+        bits_[w] = x;
+      }
+    });
+    i64 next = 0;
+    for (i64 w = 0; w < words; ++w) {
+      base_[w + 1] = base_[w] + std::popcount(bits_[w]);
+      if (next < atoms && next < base_[w + 1]) {
+        hint_[next / 64] = static_cast<u32>(w);
+        next += 64;
+      }
+    }
+    if (!(bits_[0] & 1) || base_[words] != atoms) throw std::logic_error("Inconsistent run index.");
+    hint_[next / 64] = static_cast<u32>(words);
+  }
+
+  bool present() const { return bits_.size() > 0; }
+
+  i64 atom(i64 row) const {
+    const i64 w = row / 64;
+    const u64 through = ~u64{} >> (63 - row % 64);
+    return base_[w] + std::popcount(bits_[w] & through) - 1;
+  }
+
+  i64 first(i64 atom) const {
+    // Both endpoints can contain part of the answer. A long interval of
+    // identical rows can leave any number of intervening words empty.
+    i64 lo = hint_[atom / 64], hi = hint_[atom / 64 + 1];
+    while (lo < hi) {
+      const i64 mid = (lo + hi + 1) / 2;
+      if (base_[mid] <= atom) lo = mid;
+      else hi = mid - 1;
+    }
+    i64 row = 64 * lo;
+    u64 value = bits_[lo];
+    i64 skip = atom - base_[lo];
+    if (value == ~u64{}) return row + skip;
+    for (int step = 32; step; step /= 2) {
+      const int count = std::popcount(value & ((u64{1} << step) - 1));
+      if (skip < count) continue;
+      row += step;
+      skip -= count;
+      value >>= step;
+    }
+    return row;
+  }
+
+ private:
+  Buffer<u64> bits_;
+  Buffer<u32> base_, hint_;
+};
+
+struct AtomStarts {
+  const i64* dense;
+  const AtomMap* sparse;
+  explicit operator bool() const { return dense || sparse; }
+  i64 operator[](i64 atom) const { return sparse ? sparse->first(atom) : dense[atom]; }
+  i64 atom(i64 row, i64 count) const {
+    if (sparse) return sparse->atom(row);
+    return dense ? std::upper_bound(dense, dense + count, row) - dense - 1 : row;
+  }
+};
+
 class RowPages {
   struct Page {
     i64 first, count;
     Buffer<u8> bytes;
+    Buffer<u32> lookup;
     Page(i64 start, i64 n, i64 stride) : first(start), count(n), bytes(n * stride) {}
   };
 
  public:
   std::shared_ptr<RawBlocks> share(const Source&, const u32*, u32*, int);
   Buffer<double> gram;
+  AtomMap runs;
   static constexpr i64 kBytes = i64{1} << 28;  // one 256 MiB I/O buffer
   RowPages(const Source& s, int file) : file_(file), n_(s.n), stride_(s.row_stride) {
     if (s.ptr || s.index || s.columns || s.table || !s.n || !s.d || s.row_stride != s.d * s.col_stride || (s.dtype != kF32 && s.dtype != kF64) ||
@@ -184,13 +263,21 @@ class RowPages {
     for (i64 j = 0; j < count; ++j) at[j] = {ids[j], static_cast<u32>(j)};
     std::sort(at.begin(), at.end());
     bytes.reset(count * stride_);
-    i64 j = 0;
-    original(s, [&](const Source& page, i64 first) {
-      while (j < count && at[j].first < first + page.n) {
-        std::memcpy(bytes.data() + at[j].second * stride_, static_cast<const u8*>(page.data) + (at[j].first - first) * stride_, stride_);
+    if (count && at.back().first >= n_) throw std::invalid_argument("Reference outside the input.");
+    // A fault can also map adjacent rows on either side. Retire each
+    // occupied input window, not just its first-to-last borrowed span:
+    // trimming both ends can strand mapped pages in every gap. Never
+    // visit the other windows or cross either end of this source view.
+    const auto* raw = static_cast<const u8*>(s.data);
+    for (i64 j = 0; j < count;) {
+      const i64 first = at[j].first / width_ * width_;
+      const i64 stop = std::min(n_, first + width_);
+      do {
+        std::memcpy(bytes.data() + at[j].second * stride_, raw + at[j].first * stride_, stride_);
         ++j;
-      }
-    });
+      } while (j < count && at[j].first < stop);
+      retire(raw + first * stride_, (stop - first) * stride_);
+    }
     Source ref = s;
     ref.n = count;
     ref.data = bytes.data();
@@ -200,12 +287,15 @@ class RowPages {
   // The requested rows are already in canonical storage. Gather their
   // unmodified bytes in destination order without faulting the original
   // mapping again. The cumulative prefix through page b was omitted on disk.
-  Source selected(const Source& s, const i64* starts, const i64* atoms, i64 count, Buffer<u8>& bytes, int threads) {
+  Source selected(const Source& s, AtomStarts starts, const i64* atoms, i64 count, Buffer<u8>& bytes, int threads) {
     bytes.reset(count * stride_);
     CachedRanges::Lookup memory, disk;
     for (i64 i = 0; i < count; ++i) {
       const i64 row = starts ? starts[atoms[i]] : atoms[i];
-      const i64 b = row / width_, j = where_[row];
+      const i64 b = row / width_;
+      u32 j;
+      if (separate_) lookup(row, 1, &j);
+      else j = where_[row];
       const i64 at = cache_ ? cache_->position(b, j) : -1;
       if (at >= 0) memory.emplace_back(at, i);
       else disk.emplace_back(b * width_ + j - (cache_ ? cache_->skip(b) : 0), i);
@@ -229,66 +319,252 @@ class RowPages {
     return ref;
   }
 
-  // Equal radii are broken lexicographically in the normalized columns, then
-  // by original row. Materializing every tied row can take the whole table;
-  // instead sort on as many successive columns as a window permits. After a
-  // pass, repeated[i] records equality of all columns considered so far.
+  // Spill key runs before writing the canonical table. A run is a total
+  // order of (radius or coordinate, input ID); no precision or tie information is lost.
+  void disk_keys(const Source& s, i64 extent, u32* order, u8* repeated, int threads, i64 column) {
+    struct Key {
+      double radius;
+      i64 id;
+      bool operator<(const Key& b) const { return radius < b.radius || (radius == b.radius && id < b.id); }
+    };
+    struct Mark {
+      Key high;
+      i64 run, count;
+    };
+    // Limit both the run directory and a parallel batch of sorted keys by
+    // the physical I/O window. A directory uses O(number of runs squared)
+    // entries; every mark accounts for at least one actual record.
+    const i64 limit = std::max<i64>(1, static_cast<i64>(std::sqrt(kBytes / sizeof(Mark))));
+    const i64 window = kBytes / sizeof(Key);
+    const i64 size = std::min(extent, std::max((extent + limit - 1) / limit, window / threads));
+    const i64 runs = (extent + size - 1) / size;
+    const i64 step = std::max<i64>(1, size / runs);
+    const i64 lanes = std::min<i64>({threads, runs, std::max<i64>(1, window / size)});
+    const i64 batch = size * lanes;
+    std::vector<Mark> mark;
+    {
+      Buffer<Key> key(batch);
+      i64 used = 0, first = 0;
+      auto flush = [&] {
+        if (!used) return;
+        Pool::instance().run((used + size - 1) / size, threads, [&](i64 r, int) {
+          const i64 lo = r * size, hi = std::min(lo + size, used);
+          std::sort(key.data() + lo, key.data() + hi);
+        });
+        for (i64 a = 0; a < used; a += size) {
+          const i64 r = (first + a) / size, hi = std::min(used, a + size);
+          for (i64 i = a; i < hi; i += step) {
+            const i64 end = std::min(hi, i + step);
+            mark.push_back({key[end - 1], r, end - i});
+          }
+        }
+        transfer(true, first * sizeof(Key), reinterpret_cast<u8*>(key.data()), used * sizeof(Key));
+        first += used;
+        used = 0;
+      };
+      auto fill = [&](const Source& page, i64 start, i64 begin, i64 end) {
+        for (i64 a = begin; a < end;) {
+          const i64 take = std::min(end - a, batch - used);
+          parallel_for(take, std::max<i64>(1, 65536 / s.d), threads, [&](i64 lo, i64 hi, int) {
+            std::vector<double> row(static_cast<std::size_t>(s.d));
+            for (i64 i = lo; i < hi; ++i) {
+              const i64 id = column < 0 ? start + a + i : order[a + i];
+              load_normalized(page, id - start, row.data());
+              key[used + i] = {column < 0 ? squared_norm(row.data(), s.d) : row[column], id};
+            }
+          });
+          a += take;
+          used += take;
+          if (used == batch) flush();
+        }
+      };
+      if (column < 0) original(s, [&](const Source& part, i64 first) { fill(part, first, 0, part.n); });
+      else sorted_input(s, extent, [&](i64 i) { return order[i]; }, fill);
+      flush();
+    }
+    std::sort(mark.begin(), mark.end(), [](const Mark& a, const Mark& b) { return a.high < b.high; });
+    // A band takes consecutive block maxima. Only the next block in each
+    // run can also contain keys in the band. The full blocks weigh less
+    // than size + step, and the extra ones at most runs * step. When
+    // step == 1 no partial block can occur.
+    struct Band {
+      std::vector<i64> lo, hi;
+      i64 first, last, kept;
+    };
+    std::vector<Band> band(static_cast<std::size_t>(lanes));
+    std::vector<i64> count(static_cast<std::size_t>(runs));
+    const i64 room = size + step + (step == 1 ? 0 : runs * step);
+    Buffer<Key> key(room * lanes);
+    const i64 marks = static_cast<i64>(mark.size());
+    i64 emitted = 0;
+    Key previous{};
+    for (i64 at = 0; at < marks;) {
+      i64 have = 0;
+      while (have < lanes && at < marks) {
+        Band& b = band[static_cast<std::size_t>(have++)];
+        b.lo = count;
+        b.first = at;
+        i64 total = 0;
+        do {
+          const Mark& m = mark[at++];
+          total += m.count;
+          count[m.run] += m.count;
+        } while (at < marks && total < size);
+        b.hi = count;
+        b.last = at - 1;
+      }
+      Pool::instance().run(have, threads, [&](i64 p, int) {
+        Band& b = band[p];
+        Key* out = key.data() + p * room;
+        i64 kept = 0;
+        for (i64 r = 0; r < runs; ++r) {
+          const i64 begin = r * size + b.lo[r];
+          const i64 end = std::min({extent, (r + 1) * size, r * size + b.hi[r] + (step == 1 ? 0 : step)});
+          if (end == begin) continue;
+          if (kept + end - begin > room) throw std::logic_error("Inconsistent run directory.");
+          Key* read = out + kept;
+          transfer(false, begin * sizeof(Key), reinterpret_cast<u8*>(read), (end - begin) * sizeof(Key));
+          for (i64 i = 0; i < end - begin; ++i) {
+            const Key v = read[i];
+            if (mark[b.last].high < v) break;
+            if (!b.first || mark[b.first - 1].high < v) out[kept++] = v;
+          }
+        }
+        std::sort(out, out + kept);
+        b.kept = kept;
+      });
+      for (i64 p = 0; p < have; ++p) {
+        const Key* from = key.data() + p * room;
+        for (i64 j = 0; j < band[p].kept; ++j) {
+          const Key v = from[j];
+          if (emitted >= extent || v.id < 0 || v.id >= n_ || (emitted && !(previous < v))) throw std::logic_error("Invalid radius order.");
+          order[emitted] = static_cast<u32>(v.id);
+          repeated[emitted] = emitted && v.radius == previous.radius;
+          previous = v;
+          ++emitted;
+        }
+      }
+    }
+    if (emitted != extent) throw std::runtime_error("Incomplete radius order.");
+  }
+
+  // Only input windows containing selected IDs are accessed. Every as-yet
+  // unresolved group is in increasing input order.
+  template <class Id, class Work>
+  void sorted_input(const Source& s, i64 length, Id&& id, Work&& work) {
+    for (i64 lo = 0; lo < length;) {
+      const i64 start = id(lo) / width_ * width_;
+      Source part = s;
+      part.data = static_cast<const u8*>(s.data) + start * stride_;
+      part.n = std::min(width_, n_ - start);
+      i64 hi = lo + 1;
+      while (hi < length && id(hi) < start + part.n) ++hi;
+      try {
+        work(part, start, lo, hi);
+      } catch (...) {
+        retire(part.data, part.n * stride_);
+        throw;
+      }
+      retire(part.data, part.n * stride_);
+      lo = hi;
+    }
+  }
+
+  void disk_order(const Source& s, u32* order, u8* repeated, int threads) {
+    disk_keys(s, n_, order, repeated, threads, -1);
+    break_ties(s, order, repeated, threads);
+  }
+
+  // Sort bounded batches of whole groups by normalized coordinates and ID.
+  // For a group itself too large, first find a coordinate that distinguishes
+  // it. Rank by that coordinate and ID only. The next unresolved group has
+  // a strictly longer common prefix. A group of identical rows needs no sort.
   void break_ties(const Source& s, u32* order, u8* repeated, int threads) {
-    Buffer<u32> slot;
-    i64 col = 0;
-    while (col < s.d) {
-      i64 ties = 0;
-      for (i64 i = 0; i < n_; ++i) ties += (repeated[i] || (i + 1 < n_ && repeated[i + 1]));
-      if (!ties) return;
-      slot.reset(n_);
-      i64 at = 0;
-      for (i64 i = 0; i < n_; ++i)
-        if (repeated[i] || (i + 1 < n_ && repeated[i + 1])) slot[order[i]] = static_cast<u32>(++at);
-      const i64 width = std::min(s.d - col, std::max<i64>(1, kBytes / (ties * 8)));
-      Buffer<double> key(ties * width);
-      original(s, [&](const Source& page, i64 start) {
-        parallel_for(page.n, std::max<i64>(1, 65536 / s.d), threads, [&](i64 a, i64 b, int) {
-          std::vector<double> x(static_cast<std::size_t>(s.d));
-          for (i64 j = a; j < b; ++j) {
-            const i64 t = slot[start + j];
-            if (!t) continue;
-            load_normalized(page, j, x.data());
-            std::copy_n(x.data() + col, width, key.data() + (t - 1) * width);
+    struct Entry {
+      u32 id, group, slot;
+    };
+    const i64 room = std::max<i64>(1, kBytes / (sizeof(Entry) + s.d * sizeof(double)));
+    for (i64 at = 0; at < n_;) {
+      std::vector<Entry> todo;
+      while (at < n_) {
+        i64 last = at + 1;
+        while (last < n_ && repeated[last]) ++last;
+        const i64 length = last - at;
+        if (length == 1) {
+          ++at;
+          continue;
+        }
+        if (length + static_cast<i64>(todo.size()) > room) {
+          if (!todo.empty()) break;
+          u32* ids = order + at;
+          std::vector<double> first(s.d), x(s.d);
+          i64 shared = s.d;
+          sorted_input(s, length, [&](i64 i) { return ids[i]; }, [&](const Source& part, i64 start, i64 lo, i64 hi) {
+            if (!lo) load_normalized(part, ids[0] - start, first.data());
+            for (i64 i = std::max<i64>(lo, 1); shared && i < hi; ++i) {
+              load_normalized(part, ids[i] - start, x.data());
+              for (i64 k = 0; k < shared; ++k) {
+                if (x[k] == first[k]) continue;
+                shared = k;
+                break;
+              }
+            }
+          });
+          if (shared == s.d) at = last;
+          else disk_keys(s, length, ids, repeated + at, threads, shared);
+          continue;
+        }
+        for (i64 j = at; j < last; ++j) todo.push_back({order[j], static_cast<u32>(at), 0});
+        at = last;
+      }
+      if (todo.empty()) continue;
+      std::sort(todo.begin(), todo.end(), [](const Entry& a, const Entry& b) { return a.id < b.id; });
+      Buffer<double> key(static_cast<i64>(todo.size()) * s.d);
+      sorted_input(s, todo.size(), [&](i64 i) { return todo[i].id; }, [&](const Source& part, i64 start, i64 lo, i64 hi) {
+        parallel_for(hi - lo, std::max<i64>(1, 65536 / s.d), threads, [&](i64 a, i64 b, int) {
+          for (i64 i = lo + a; i < lo + b; ++i) {
+            todo[i].slot = static_cast<u32>(i);
+            load_normalized(part, todo[i].id - start, key.data() + i * s.d);
           }
         });
       });
-      auto compare = [&](u32 i, u32 j) {
-        const double* x = key.data() + (static_cast<i64>(slot[i]) - 1) * width;
-        const double* y = key.data() + (static_cast<i64>(slot[j]) - 1) * width;
-        for (i64 c = 0; c < width; ++c)
-          if (x[c] != y[c]) return x[c] < y[c] ? -1 : 1;
+      auto compare = [&](const Entry& a, const Entry& b) {
+        if (a.group != b.group) return a.group < b.group ? -1 : 1;
+        const double* x = key.data() + a.slot * s.d;
+        const double* y = key.data() + b.slot * s.d;
+        for (i64 k = 0; k < s.d; ++k)
+          if (x[k] != y[k]) return x[k] < y[k] ? -1 : 1;
         return 0;
       };
-      for (i64 i = 0; i < n_;) {
-        i64 j = i + 1;
-        while (j < n_ && repeated[j]) ++j;
-        if (j > i + 1) {
-          std::sort(order + i, order + j, [&](u32 a, u32 b) {
-            const int c = compare(a, b);
-            return c < 0 || (!c && a < b);
-          });
-          for (i64 t = i + 1; t < j; ++t) repeated[t] = compare(order[t - 1], order[t]) == 0;
-        }
-        i = j;
+      std::sort(todo.begin(), todo.end(), [&](const Entry& a, const Entry& b) {
+        const int c = compare(a, b);
+        return c < 0 || (!c && a.id < b.id);
+      });
+      i64 write = 0;
+      for (std::size_t j = 0; j < todo.size(); ++j) {
+        if (!j || todo[j].group != todo[j - 1].group) write = todo[j].group;
+        repeated[write] = j && compare(todo[j - 1], todo[j]) == 0;
+        order[write++] = todo[j].id;
       }
-      col += width;
     }
   }
 
   // Counting-sort the file into page-sized consecutive ranges of canonical
   // positions. Within each range a small index supplies the exact row order;
   // this avoids a second full-file copy and all random writes to the disk.
-  void arrange(const Source& s, const u32* order, int threads) {
-    where_.reset(n_);
+  bool separate() const { return separate_; }
+  void arrange(const Source& s, const u32* order, int threads, bool separate = false) {
+    separate_ = separate;
+    if (!separate) where_.reset(n_);
     Buffer<u32> rank(n_);
-    parallel_for(n_, 1 << 16, threads, [&](i64 lo, i64 hi, int) {
-      for (i64 i = lo; i < hi; ++i) rank[order[i]] = static_cast<u32>(i);
-    });
+    const i64 window = separate ? std::min<i64>(n_, kBytes / sizeof(u32)) : n_;
+    for (i64 first = 0; first < n_; first += window) {
+      const i64 length = std::min(window, n_ - first);
+      parallel_for(length, 1 << 16, threads, [&](i64 lo, i64 hi, int) {
+        for (i64 i = lo; i < hi; ++i) rank[order[first + i]] = static_cast<u32>(first + i);
+      });
+      if (separate) retire(order + first, length * sizeof(u32));
+    }
     Buffer<u8> buffer(width_ * stride_);
     std::vector<i64> fill(static_cast<std::size_t>(pages_));
     original(s, [&](const Source& page, i64 first) {
@@ -314,7 +590,10 @@ class RowPages {
         i64* cursor = group.data() + part * pages_;
         for (i64 i = part * page.n / parts; i < (part + 1) * page.n / parts; ++i) {
           const i64 pos = rank[first + i], b = pos / width_, j = cursor[b]++;
-          where_[pos] = static_cast<u32>(fill[b] + j - start[b]);
+          // The input position has been read for the last time. On an
+          // external index keep its location there, not in a second table.
+          u32& offset = separate ? rank[first + i] : where_[pos];
+          offset = static_cast<u32>(fill[b] + j - start[b]);
           std::memcpy(buffer.data() + j * stride_, static_cast<const u8*>(page.data) + i * stride_, stride_);
         }
       });
@@ -329,6 +608,19 @@ class RowPages {
         fill[b] += count;
       }
     });
+    if (separate) {
+      // Restore canonical order one slice at a time. These integers follow
+      // the possible row data and are read only with their page.
+      Buffer<u32> local(window);
+      for (i64 first = 0; first < n_; first += window) {
+        const i64 length = std::min(window, n_ - first);
+        parallel_for(length, 1 << 16, threads, [&](i64 lo, i64 hi, int) {
+          for (i64 i = lo; i < hi; ++i) local[i] = rank[order[first + i]];
+        });
+        transfer(true, n_ * stride_ + first * sizeof(u32), reinterpret_cast<u8*>(local.data()), length * sizeof(u32));
+        retire(order + first, length * sizeof(u32));
+      }
+    }
     if (cache_) cache_->done = true;
     for (i64 b = 0; b < pages_; ++b) {
       if (fill[b] != std::min(width_, n_ - b * width_)) throw std::runtime_error("Incomplete canonical page.");
@@ -345,7 +637,7 @@ class RowPages {
       Source local = s;
       local.data = p->bytes.data();
       local.n = have;
-      local.index = where_.data() + first;
+      local.index = offsets(*p) + (first - p->first);
       load_rows(
           local, have, [](i64 i) { return i; }, x);
       first += have;
@@ -356,7 +648,7 @@ class RowPages {
   // All atoms or a sorted subset of them. The first row of a run represents
   // that atom; no duplicate or landmark must shift a subsequent position.
   template <class Work>
-  void atoms(const Source& s, const i64* starts, const u32* subset, i64 count, int threads, Work&& work) {
+  void atoms(const Source& s, AtomStarts starts, const u32* subset, i64 count, int threads, Work&& work) {
     auto row = [&](i64 i) {
       const i64 a = subset ? static_cast<i64>(subset[i]) : i;
       return starts ? starts[a] : a;
@@ -366,7 +658,8 @@ class RowPages {
       auto p = get(row(i));
       const i64 first = i;
       index.clear();
-      while (i < count && row(i) < p->first + p->count) index.push_back(where_[row(i++)]);
+      const u32* positions = offsets(*p);
+      while (i < count && row(i) < p->first + p->count) index.push_back(positions[row(i++) - p->first]);
       Source local = s;
       local.data = p->bytes.data();
       local.n = i - first;
@@ -388,6 +681,10 @@ class RowPages {
   }
 
  private:
+  void lookup(i64 first, i64 count, u32* out) const {
+    transfer(false, n_ * stride_ + first * sizeof(u32), reinterpret_cast<u8*>(out), count * sizeof(u32));
+  }
+  const u32* offsets(const Page& page) const { return separate_ ? page.lookup.data() : where_.data() + page.first; }
   std::shared_ptr<Page> get(i64 pos) {
     std::lock_guard<std::mutex> lock(guard_);
     const i64 first = pos / width_ * width_;
@@ -398,6 +695,10 @@ class RowPages {
       const i64 prefix = cache_ ? cache_->gather(b, p->bytes.data()) : 0;
       const i64 offset = first + prefix - (cache_ ? cache_->skip(b) : 0);
       transfer(false, offset * stride_, p->bytes.data() + prefix * stride_, (p->count - prefix) * stride_);
+      if (separate_) {
+        p->lookup.reset(p->count);
+        lookup(first, p->count, p->lookup.data());
+      }
       current_ = std::move(p);
     }
     return current_;
@@ -430,6 +731,7 @@ class RowPages {
   int file_;
   i64 n_, stride_, width_, pages_;
   Buffer<u32> where_;
+  bool separate_ = false;
   std::unique_ptr<CachedRanges> cache_;
   std::mutex guard_;
   std::shared_ptr<Page> current_;
@@ -470,6 +772,12 @@ class RawBlocks {
       const i64 bytes = std::min(kWindow, total - at);
       RowPages::transfer(file, false, at, page_.as<u8>(), bytes);
       send(suffix_.at + at, bytes);
+    }
+    if (!where) {
+      // `item` is a permutation. After reading each canonical page offset,
+      // we can overwrite that same slot with the resulting proposal rank.
+      RowPages::transfer(file, false, n * stride, reinterpret_cast<u8*>(position), n * sizeof(u32));
+      where = position;
     }
     const i64 step = kWindow / sizeof(u32);
     for (i64 at = 0; at < n; at += step) {
@@ -645,7 +953,7 @@ inline std::shared_ptr<RawBlocks> RowPages::share(const Source& s, const u32* it
   Gpu* gpu = Gpu::get();
   if (!gpu) return {};
   try {
-    return std::make_shared<RawBlocks>(*gpu, *cache_, file_, s, width_, where_.data(), item, position, threads);
+    return std::make_shared<RawBlocks>(*gpu, *cache_, file_, s, width_, separate_ ? nullptr : where_.data(), item, position, threads);
   } catch (const std::bad_alloc&) {
     return {};
   }

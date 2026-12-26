@@ -20,28 +20,27 @@ inline double normal_quantile(double p) {
   constexpr double c4 = -2.549732539343734e+00, c5 = 4.374664141464968e+00, c6 = 2.938163982698783e+00;
   constexpr double d1 = 7.784695709041462e-03, d2 = 3.224671290700398e-01, d3 = 2.445134137142996e+00;
   constexpr double d4 = 3.754408661907416e+00;
-  constexpr double p_low = 0.02425, p_high = 1.0 - p_low;
+  constexpr double p_low = 0.02425;
+  const bool upper = p > 0.5;
+  const double pt = upper ? 1.0 - p : p;
   double z = 0.0;
-  if (p < p_low) {
-    const double q = std::sqrt(-2.0 * std::log(p));
+  if (pt < p_low) {
+    const double q = std::sqrt(-2.0 * std::log(pt));
     z = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
-  } else if (p <= p_high) {
-    const double q = p - 0.5, r = q * q;
-    z = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
   } else {
-    const double q = std::sqrt(-2.0 * std::log(1.0 - p));
-    z = -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+    const double q = pt - 0.5, r = q * q;
+    z = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
   }
-  // One Halley refinement step on Phi(z) = 0.5 * erfc(-z / sqrt(2)) for full IEEE-754 double accuracy.
+  // One Halley refinement step on the lower tail Phi(z) = 0.5 * erfc(-z / sqrt(2)) for < 1e-15 symmetry.
   constexpr double kInvSqrt2 = 0.70710678118654752440084436210485;
   constexpr double kInvSqrt2Pi = 0.39894228040143267793994605993438;
-  const double err = 0.5 * std::erfc(-z * kInvSqrt2) - p;
+  const double err = 0.5 * std::erfc(-z * kInvSqrt2) - pt;
   const double pdf = kInvSqrt2Pi * std::exp(-0.5 * z * z);
   if (pdf > 0.0) {
     const double u = err / pdf;
     z -= u / (1.0 + 0.5 * z * u);
   }
-  return z;
+  return upper ? -z : z;
 }
 
 // One group at a time: its softest mode, the order it implies, and the best

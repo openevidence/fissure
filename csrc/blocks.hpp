@@ -16,6 +16,7 @@ struct Measure {
   const double* axes;  // d x r, or null
   i64 r;
   BlockPages* pages;
+  const void* turned;  // optional pre-packed RightFactor(axes, d, r)
   i64 dimension() const { return axes ? r : source->d; }
 };
 
@@ -30,7 +31,13 @@ class Loader {
       m_.source = &shape_;
       m_.axes = nullptr;
     }
-    if (m_.axes && turned) factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
+    if (m_.axes && turned) {
+      if (m_.turned) factor_ = static_cast<const RightFactor*>(m_.turned);
+      else {
+        own_factor_ = std::make_unique<RightFactor>(m.axes, m.source->d, m.r, threads);
+        factor_ = own_factor_.get();
+      }
+    }
   }
   // Rows on the axes, given by their canonical positions (null: from `first` on).
   void operator()(const u32* position, i64 first, i64 count, double* out) const {
@@ -101,7 +108,8 @@ class Loader {
   }
   Source shape_{};
   Measure m_;
-  std::unique_ptr<RightFactor> factor_;
+  const RightFactor* factor_ = nullptr;
+  std::unique_ptr<RightFactor> own_factor_;
 };
 
 // Canonical positions of the members of each block. `order` lists input rows,
@@ -299,6 +307,7 @@ struct Block {
   i64 count;
   const double* mean;
   const double* dense;  // scatter matrix, or null
+  const void* dense_factor;  // optional pre-packed RightFactor(dense, d, d)
 };
 
 // Scatter matrix of a block.
@@ -481,11 +490,17 @@ inline double inner(const Loader& load, const Block& a, const Block& b, i64 d, i
   }
   if (a.dense) return inner(load, b, a, d, threads);
   if (b.dense) {  // sum of z S z'
-    const RightFactor right(b.dense, d, d);
-    return parallel_sum(a.count, 64, threads_for(a.count * d * d, i64{1} << 18, threads), [&](i64 lo, i64 hi) {
+    std::unique_ptr<RightFactor> own_right;
+    const RightFactor* right_ptr = static_cast<const RightFactor*>(b.dense_factor);
+    if (!right_ptr) {
+      own_right = std::make_unique<RightFactor>(b.dense, d, d, threads);
+      right_ptr = own_right.get();
+    }
+    const i64 chunk = std::max<i64>(1, std::min<i64>(64, (i64{1} << 12) / std::max<i64>(1, d)));
+    return parallel_sum(a.count, chunk, threads_for(a.count * d * d, i64{1} << 18, threads), [&](i64 lo, i64 hi) {
       Buffer<double> z((hi - lo) * d), y((hi - lo) * d);
       load.centred(a.rows + lo, hi - lo, a.mean, z.data());
-      right.multiply(z.data(), hi - lo, y.data());
+      right_ptr->multiply(z.data(), hi - lo, y.data());
       return dot(z.data(), y.data(), (hi - lo) * d);
     });
   }
@@ -759,7 +774,8 @@ inline void line(const Loader& load, const Block& a, const Block& b, const doubl
 }
 
 // l += A S A' for r directions A, given as the right factor A' (d x r).
-inline void add_projected(const Loader& load, const Block& b, const double* axes, const RightFactor& upright, i64 r, i64 d, double* l, int threads) {
+inline void add_projected(const Loader& load, const Block& b, const double* axes, const RightFactor& upright, i64 r, i64 d, double* l, int threads,
+                          const RightFactor* lifted_upright = nullptr) {
   if (b.dense) {
     Buffer<double> y(r * d), s(r * r);
     product(axes, r, d, b.dense, d, y.data(), threads);
@@ -768,18 +784,25 @@ inline void add_projected(const Loader& load, const Block& b, const double* axes
     return;
   }
   Buffer<double> lifted, middle, turned;
-  const double *wide = load.lift(axes, r, lifted, threads), *mean = load.lift(b.mean, 1, middle, threads);
+  const double* mean = load.lift(b.mean, 1, middle, threads);
   d = load.columns();
+  const RightFactor* active = lifted_upright;
   std::unique_ptr<RightFactor> own;
-  if (wide != axes) {
-    turned.reset(d * r);
-    transpose(wide, r, d, turned.data(), threads);
-    own = std::make_unique<RightFactor>(turned.data(), d, r, threads);
+  if (!active) {
+    const double* wide = load.lift(axes, r, lifted, threads);
+    if (wide != axes) {
+      turned.reset(d * r);
+      transpose(wide, r, d, turned.data(), threads);
+      own = std::make_unique<RightFactor>(turned.data(), d, r, threads);
+      active = own.get();
+    } else {
+      active = &upright;
+    }
   }
   add_scatter(b.count, r, [&](i64 lo, i64 hi, double* out) {
     std::vector<double> z(static_cast<std::size_t>((hi - lo) * d));
     load.plain(b.rows + lo, hi - lo, mean, z.data());
-    (own ? *own : upright).multiply(z.data(), hi - lo, out);
+    active->multiply(z.data(), hi - lo, out);
   }, l, threads, r * d / 4);
 }
 

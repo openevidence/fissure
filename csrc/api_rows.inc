@@ -79,11 +79,47 @@ extern "C" int fissure_paged_totals(const Source* s, i64* sums, void* p, int thr
     });
   });
 }
+// The bit dictionary is owned by the page reader, not by a fitted model.
+extern "C" int fissure_paged_runs(const u8* repeated, i64 n, i64 atoms, void* p, int threads) {
+  return guard([&] { static_cast<RowPages*>(p)->runs.index(repeated, n, atoms, threads); });
+}
+extern "C" int fissure_paged_sites(const u32* order, i64 n, i64 atoms, u32* rows, i64* mass, u16* owner, void* p, int threads) {
+  return guard([&] {
+    const auto& pages = *static_cast<RowPages*>(p);
+    const auto& runs = pages.runs;
+    const i64 window = RowPages::kBytes / sizeof(u32);
+    for (i64 first = 0; first < n; first += window) {
+      const i64 count = std::min(window, n - first);
+      parallel_for(count, 1 << 16, threads, [&](i64 lo, i64 hi, int) {
+        for (i64 i = first + lo; i < first + hi; ++i) {
+          const i64 atom = runs.atom(i);
+          owner[order[i]] = static_cast<u16>(atom);
+          if (!i || runs.atom(i - 1) != atom) rows[atom] = order[i];
+        }
+      });
+      if (pages.separate()) RowPages::retire(order + first, count * sizeof(u32));
+    }
+    for (i64 a = 0; a < atoms; ++a) mass[a] = (a + 1 == atoms ? n : runs.first(a + 1)) - runs.first(a);
+  });
+}
+extern "C" int fissure_spilled_order(const Source* s, u32* order, u8* repeated, void* p, int threads) {
+  return guard([&] { static_cast<RowPages*>(p)->disk_order(*s, order, repeated, threads); });
+}
 extern "C" int fissure_paged_order(const Source* s, u32* order, u8* repeated, void* p, int threads) {
   return guard([&] {
     canonical_order(*s, order, repeated, threads, static_cast<RowPages*>(p));
     RowPages::retire(s->data, s->n * s->row_stride);
   });
+}
+// The permutation is an immutable temporary mapping when kept separately.
+extern "C" int fissure_spilled_arrange(const Source* s, const u32* order, void* p, int threads) {
+  return guard([&] { static_cast<RowPages*>(p)->arrange(*s, order, threads, true); });
+}
+extern "C" int fissure_retire_index(const void* first, i64 bytes) {
+  return guard([&] { RowPages::retire(first, bytes); });
+}
+extern "C" int fissure_save(i64 file, i64 offset, i64 bytes, u8* rows) {
+  return guard([&] { RowPages::transfer(static_cast<int>(file), true, offset, rows, bytes); });
 }
 extern "C" int fissure_paged_arrange(const Source* s, const u32* order, void* p, int threads) {
   return guard([&] { static_cast<RowPages*>(p)->arrange(*s, order, threads); });

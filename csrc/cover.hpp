@@ -9,9 +9,30 @@
 
 namespace fissure {
 
+// The pilot takes the square root of the site capacity. For a 16-bit
+// site ID its chart IDs therefore occupy a single byte. Retain the wider
+// representation for a caller that supplies more pilot rows.
+class PilotChart {
+ public:
+  PilotChart() = default;
+  PilotChart(i64 atoms, i64 charts) {
+    if (charts - 1 <= std::numeric_limits<u8>::max()) small_.reset(atoms);
+    else large_.reset(atoms);
+  }
+  void set(i64 i, u32 value) {
+    if (small_.size()) small_[i] = static_cast<u8>(value);
+    else large_[i] = static_cast<u16>(value);
+  }
+  u16 operator[](i64 i) const { return small_.size() ? small_[i] : large_[i]; }
+
+ private:
+  Buffer<u8> small_;
+  Buffer<u16> large_;
+};
+
 class PilotCover {
  public:
-  void take(const Source& s, i64 atoms, const float* distance, Buffer<u16>& labels) {
+  void take(const Source& s, i64 atoms, const float* distance, PilotChart& labels) {
     const i64 h = s.n;
     // In this range all the coordinates use the same raw metric. Else the
     // unpartitioned search also handles subnormal units and rotated tables.
@@ -57,7 +78,7 @@ class PilotCover {
     group_ = std::move(propose);
   }
 
-  void prepare(const i64* chosen, i64 capacity, Buffer<u16>& labels) {
+  void prepare(const i64* chosen, i64 capacity, PilotChart& labels) {
     if (masks_.empty()) return;
     chart_ = std::move(labels);
     references_.resize(masks_.size());
@@ -112,7 +133,7 @@ class PilotCover {
 
  private:
   mutable std::unique_ptr<integer::CoverBank> bank_;
-  Buffer<u16> chart_;
+  PilotChart chart_;
   std::vector<u16> group_;
   std::vector<std::vector<u8>> masks_;
   std::vector<std::vector<u32>> references_;

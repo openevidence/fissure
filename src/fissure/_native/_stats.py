@@ -35,15 +35,21 @@ def _square(block):
 class _Meeting:
     """Two blocks with scatter matrices A and B whose means are ``length * axis`` apart."""
 
-    def __init__(self, left, right, axes, upright):
+    def __init__(self, left, right, axes, upright, lifted_upright=None):
         source, r = left.source, len(axes)
+        self._axes = axes
         self.length, self.axis = _direction(left.mean - right.mean)
         self.toward = np.empty((2, left.mean.size))  # A and B times the axis
-        self.chart = np.empty((r, r))  # A + B on the axes of the centres
+        if r:
+            ca = source.chart(left, axes, upright, lifted_upright)
+            cb = source.chart(right, axes, upright, lifted_upright)
+            self.chart = ca + cb
+        else:
+            self.chart = np.empty((0, 0))
         shared, deviation = np.empty(1), np.empty(1)
         pair = source.ready(left, right)
-        source._call("fissure_meet", byref(pair[0]), byref(pair[1]), axes, upright.handle, r, self.axis,
-                     left.trace + right.trace, self.chart, self.toward, shared, deviation)
+        source._call("fissure_meet", byref(pair[0]), byref(pair[1]), axes, upright.handle, 0, self.axis,
+                     left.trace + right.trace, None, self.toward, shared, deviation)
         self.along = (self.toward @ self.axis).tolist()
         # |A + B|^2, and the same less the mean diagonal of A + B. Measured
         # entry by entry when both matrices are at hand.
@@ -67,6 +73,13 @@ class _Meeting:
             radial += block.radial + 2.0 * step * toward + (block.trace + block.count * step**2) * step * self.axis
         out = Block(left.source, np.concatenate((left.rows, right.rows)), mean, trace, radial, left.members + right.members)
         out.square = self.square + 2.0 * between * sum(self.along) + between**2
+        if left.chart is not None and right.chart is not None and len(self._axes):
+            r = len(self._axes)
+            if 8 * r * r * (len(left.source._charts) + 1) <= 256 << 20:
+                vd = matmul(self._axes, self.length * self.axis)
+                out.chart = left.chart + right.chart + weight * np.outer(vd, vd)
+                left.source._charts[id(out)] = out
+        left.source.drop_chart(left, right)
         left.source.unite(left, right, out, weight, self.length * self.axis)
         return out
 
@@ -321,6 +334,7 @@ class _Background:
     axes: np.ndarray
     scale_field: np.ndarray
     pilot_map: tuple | None = None
+    lifted_upright: object = None
 
     def __post_init__(self):
         self.upright = _native.Upright(self.axes.T)
@@ -376,7 +390,7 @@ class _Background:
 
     def contact(self, left, right, clock, residual, conductance, perimeter, mass, has_external=True):
         """What two blocks reveal of an interface or of separate origins."""
-        meeting = _Meeting(left, right, self.axes, self.upright)
+        meeting = _Meeting(left, right, self.axes, self.upright, self.lifted_upright)
         av = (left.trace + self.variance) / left.count
         bv = (right.trace + self.variance) / right.count
         delta = left.mean - right.mean
@@ -842,7 +856,11 @@ def _background(x, eigenvalues, labels, owner, count, quotient, volume, state, p
     spectrum /= spectrum.sum()
     factors = _contrasts(counts, means)
     local_model = _noise(x, parts, means, counts, within, radius2, labels, owner, quotient, volume, state)
-    return parts, _Background(radius2, rank, spectrum, local_model, *factors, _scale_field(parts, radius2))
+    lifted_u = None
+    m_axes = x.measure._keep[2]
+    if m_axes is not None and not (x.blocks is not None and x._turn) and len(factors[3]):
+        lifted_u = _native.Upright(matmul(m_axes, factors[3].T))
+    return parts, _Background(radius2, rank, spectrum, local_model, *factors, _scale_field(parts, radius2), lifted_upright=lifted_u)
 
 
 def _within(links, inside):
@@ -923,6 +941,7 @@ def coarsen(x, eigenvalues, owner, count, z, contacts, pilot=None):
         lm_fine["vol0"] = volume.copy()
         lm_fine["pi0"] = volume / volume.sum()
         lm_fine["diff0"] = lm0["diff0"][fine_to_pilot]
+        # Fine children inherit their parent pilot block nuisance variance intentionally.
         lm_fine["var0"] = lm0["var0"][fine_to_pilot]
         lm_fine["contr0"] = lm0["contr0"][fine_to_pilot]
         lm_fine["mod_of_cand"] = lm0["mod_of_cand"][fine_to_pilot]
@@ -930,6 +949,7 @@ def coarsen(x, eigenvalues, owner, count, z, contacts, pilot=None):
             bg0.variance, bg0.rank, bg0.spectrum, lm_fine,
             bg0.root_counts, bg0.directions, bg0.power, bg0.axes, bg0.scale_field,
             pilot_map=(fine_to_pilot, init_counts.astype(np.float64), counts0, inv_root_c0),
+            lifted_upright=bg0.lifted_upright,
         )
     else:
         fine_to_pilot = None

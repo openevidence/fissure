@@ -1,4 +1,4 @@
-# FISSURE (v0.17.0)
+# FISSURE (v0.18.0)
 
 **Zero-tuning, GPU-accelerated hierarchical clustering with calibrated null rejection.**
 
@@ -17,13 +17,19 @@ FISSURE (`fissure-cluster`) replaces resolution-parameter clustering such as Lei
 - **Zero tuning knobs:** No resolution parameter, neighborhood size `k`, or cluster count `K` to sweep.
 - **Calibrated null rejection:** Returns `K = 1` across isotropic/anisotropic Gaussians, heavy-tailed distributions, smooth trajectories, 1M-cell clouds, 10k-cell Pearson-residual nulls (0/60), published log1p/raw CD14 Poisson depth nulls (0/30 each), and 91% of equal-weight multi-column categorical tables (13/144).
 - **Resolution-limit-free & hierarchical:** Separates 0.05%–0.5% rare populations alongside massive clusters without fragmenting giant clouds, while exposing exact multi-scale cuts via `cut(k)`.
-- **Native speed & 100M single-L4 scaling:** Runs natively on CPU and NVIDIA GPU, clustering 10M cells in 13.5–15.6 s on an H100 and 100M × 50 cells in 123.0 s (single-connected) to 261.3 s (40 classes) on one L4 GPU.
+- **Native speed & 100M single-L4 scaling:** Runs natively on CPU and NVIDIA GPU, clustering 10M cells in 13.5–15.6 s on an H100 (v0.16.0), 100M × 50 cells in 123.0–261.3 s on one L4 (v0.16.0), and 150M × 50 mapped cells (40 classes, ARI = 1.000) inside a strict 8.0 GiB RAM cap on one L4 (v0.18.0).
 
 ## How it works
 
 FISSURE builds an adaptive reversible contact graph at local empty-ball scale, proposes candidate groups by spectral sweep, and greedily merges any pair whose diffusion separation fails an analytical likelihood and unimodal-spread test against a localized background.
 
 The full mathematical derivation is in [METHOD.md](METHOD.md).
+
+### What's new in v0.18.0
+
+- **Up to 2.4× faster high-dimensional sparse coarsening with 100% bit-exact parity:** Caches subspace projections, pre-lifted contrast bases, per-block projected scatter charts (updated algebraically via the parallel-axis theorem on merge), and packed dense scatter factors across CPU and GPU. Cuts 10,000 × 512 2-hot L4 wall time 2.36× (435.3 → 184.1 s mean across 6 seeds; seed 0: 370.7 → 152.1 s), 3-hot CPU fits from 10.4 to 8.2 s, and 5-hot CPU fits from 40.3 to 31.9 s while preserving bit-identical SHA-256 labels across all 17 open single-cell cohorts and all 9 real atlases below (0 accuracy or null changes).
+- **Hard-8 GiB disk-backed streaming up to 150M+ rows on one L4 GPU:** Adds external key-run canonical ordering, bit-packed run indices, separated per-page lookup tables, disk-spilled component membership and label assembly, and cgroup-aware paged-child concurrency bounds. Verified inside a strict 8.0 GiB memory limit on a single L4 GPU for 40M × 50 connected (48.4 s, K = 1, 3.07 GiB peak host RAM) and 150M × 50 40-class grouped (1,054 s, exact K = 40, ARI = 1.000, 6.87 GiB peak host RAM) memory-mapped tables.
+- **Exact quantile symmetry and complete open-17 rare-cell receipts:** Evaluates the native normal quantile symmetrically across both tails, refreshes CPU timings and human heart subsample K ranges (42–46) in `benchmarks/final_scorecard.json`, and confirms zero regressions across all 5 null classes and all 5 open-17 rare-cell cohorts (0.2% FACS 0.876, 0.5% FACS 0.965, PBMC 68k 0.414, Drosophila 57k 0.372, Mouse retina 0.236; mean 0.573).
 
 ### What's new in v0.17.0
 
@@ -139,7 +145,7 @@ It also passes 0/15 shuffled PBMC 68k, 7/7 disconnected stacks, and 30/30 trache
 
 Datasets marked † were held out in v0.1.0 (candidates in later releases were evaluated on them before locking); accuracy numbers are read programmatically from [benchmarks/final_scorecard.json](benchmarks/final_scorecard.json).
 
-| Dataset (N, true K) | FISSURE v0.17.0 (L4 GPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
+| Dataset (N, true K) | FISSURE v0.18.0 (L4 GPU) | Leiden (res=1.0) | Leiden sweep (0.2–5.0) ARI | Louvain | PhenoGraph | HDBSCAN |
 |---|---:|---:|---:|---:|---:|---:|
 | MNIST digits (70,000, 10) | K=11, ARI 0.913, NMI 0.901 (3.20s) | K=13, ARI 0.850, NMI 0.886 (10.97s) | 0.262–0.905 | ARI 0.785 | — | ARI 0.052 (83% noise) |
 | Fashion-MNIST (70,000, 10) | K=9, ARI 0.468, NMI 0.665 (5.18s) | K=23, ARI 0.387, NMI 0.604 (10.31s) | 0.142–0.467 | ARI 0.412 | — | ARI 0.026 (35% noise) |
@@ -163,7 +169,7 @@ Datasets marked † were held out in v0.1.0 (candidates in later releases were e
 | `predict()` on MNIST, 11,211 unseen cells | 93,713 cells/s; test ARI 0.953; OOD AUROC 0.949 | 0.120 s | — |
 | `predict()` on Hydra, 4,348 unseen cells | 48,694 cells/s; test ARI 0.578; OOD AUROC 0.964 | 0.089 s | — |
 
-## Known limitations (v0.17.0)
+## Known limitations (v0.18.0)
 
 - **Ultra-rare dense-atlas subtypes & closely related OOD pairs:** Real 0.2% blood-cell spikes now reach 0.88 rare-group F1 (up from 0.27 in v0.16.1; 0.97 at 0.5%), while densely overlapping multi-lineage atlases (retina 0.24, Drosophila 0.37) still leave rare-subtype headroom; OOD novelty AUROC is 0.964 on Hydra and 0.949 on MNIST, and 0.849 averaged across five closely related blood-subtype pairs.
 - **GPU VRAM & host page-cache RSS:** GPU-resident caching speeds up large fits up to 2.85× at higher VRAM (0.58–2.34 GiB at 1M–10M; 11.34 GiB grouped and 20.84 GiB connected at 100M on an L4). On 32 GiB hosts, mapped page-cache RSS rises on grouped 20M/100M (3.47/16.38 GiB) and is reclaimed automatically under tighter RAM limits.
@@ -172,7 +178,7 @@ Datasets marked † were held out in v0.1.0 (candidates in later releases were e
 - **Discrete, binary-count & shuffled-Zeisel nulls:** Equal-weight multi-column categorical tables stay 2/24 on the four-grid spot suite (13/144 published), sparse `k-of-n` stays 8/36 on the 36-table spot suite (0/6 on 10,000 × 512 5-hot; 6/6 on 10,000 × 256 3-hot), and binary CD14 stays 1/10 (11/30 on 30 seeds); shuffled Zeisel count-PCA tables show 6/15 false splits (0/5 at 5k, 1/5 at 10k, 5/5 at 35k).
 - **Equidistant many-group mixtures:** On 432 synthetic 20–40-group equidistant mixtures (40–80D, 5–7 SD, equal or near-equal sizes), 70 merge further (mean ARI 0.7227 → 0.6839; K = 1 rises 93 → 112; 40 equal 80D groups at 6 SD merge to K = 1). Random-center mixtures (0/288), real-shaped mixtures (0/48), hubs (0/144), and all real atlases are unchanged.
 - **Human heart full-sample vs. subsample ARI:** Full-dataset human heart ARI moves 0.256 → 0.163 in v0.17.0 (K = 37 → 44, rare F1 0.252 → 0.276), aligning closely with its 99%-subsample median ARI (0.164 → 0.162, 0 collapses).
-- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.17.0): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
+- **Open sensitive constants (7):** Seven dimensionless factors remain sensitive under 0.5×/2× sweeps (zero new in v0.17.0 or v0.18.0): both `0.5 * rank` factors, merge factor `3`, innovation `0.5`, prior `0.25`, noise `0.5`, and the `π²/3` strip-unit factor.
 
 <details>
 <summary>Fixed internal constants and modeling choices</summary>

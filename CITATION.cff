@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software in your research, please cite it as below."
 title: "FISSURE: Zero-Tuning Multiscale Statistical-Flow Clustering"
 type: software
-version: "0.17.0"
+version: "0.18.0"
 date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/openevidence/fissure"

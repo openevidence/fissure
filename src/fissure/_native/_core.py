@@ -6,6 +6,7 @@ import errno
 import heapq
 import math
 import operator
+import os
 import threading
 import tempfile
 from contextlib import nullcontext
@@ -409,6 +410,36 @@ def _memory(sites, d):
     return 2800 * sites + 64 * d * np.minimum(sites, d) + np.minimum(4 * sites * d, _TILE)
 
 
+def _available_memory():
+    """Conservative available host/cgroup memory in bytes on Linux, or None."""
+    caps = []
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as handle:
+                raw = handle.read().strip()
+            if raw.isdigit():
+                val = int(raw)
+                if 0 < val < (1 << 50):
+                    caps.append(val)
+        except OSError:
+            pass
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    caps.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    return min(caps) if caps else None
+
+
+def _parallelism(need, room):
+    """Even the smallest jobs cannot run together beyond this count."""
+    fit = int(np.count_nonzero(np.cumsum(np.sort(need)) <= room))
+    return min(_native.threads(), max(1, fit))
+
+
 def _side_by_side(work, need, room):
     """Run work(i) for all i, the largest first, several at a time.
 
@@ -441,7 +472,7 @@ def _side_by_side(work, need, room):
                 held -= need[job]
                 turn.notify_all()
 
-    helpers = [threading.Thread(target=worker) for _ in range(min(len(waiting), _native.threads()) - 1)]
+    helpers = [threading.Thread(target=worker) for _ in range(_parallelism(need, room) - 1)]
     for helper in helpers:
         helper.start()
     try:
@@ -456,6 +487,74 @@ def _side_by_side(work, need, room):
             raise failure
         finally:
             failure = None
+
+
+class _ComponentRows:
+    """Stable component rows, and the labels to scatter after composition."""
+
+    def __init__(self, owner, component, count, file):
+        self.start = np.empty(count + 1, np.int64)
+        item = np.empty(len(owner), dtype=np.uint32)
+        _native.serial("fissure_partition", len(owner), owner, component, count, self.start, item)
+        self.file = file
+        if file is None:
+            self.item, self.owner = item, owner
+            return
+        # The row ids support random access while fitting the children.
+        # The owner ids are read only once in physical order on output.
+        save = file.fileno()
+        _native.serial("fissure_save", save, 0, item.nbytes, item)
+        for part in tiles(len(item), owner.itemsize):
+            block = owner[item[part]]
+            offset = item.nbytes + part.start * owner.itemsize
+            _native.serial("fissure_save", save, offset, block.nbytes, block)
+        self.end = item.nbytes + owner.nbytes
+        self.fine = np.empty(count, dtype=bool)
+        if os.fstat(save).st_size != self.end:
+            raise RuntimeError("Incomplete membership store.")
+        self.item = np.memmap(file, dtype=item.dtype, mode="r", shape=item.shape)
+        self.owner_dtype = owner.dtype
+
+    def hold(self, c, rows, child):
+        if self.file is None:
+            return
+        _native.retire_index(rows)
+        self.fine[c] = child._candidate_labels is not None
+        at = int(self.start[c])
+        # Child cluster and fine IDs are bounded by the number of rows.
+        # The parent can discard local labels as soon as the ranges are
+        # complete; composing the hierarchies needs no per-row state.
+        for labels in (child.labels_, child._candidate_labels):
+            if labels is None:
+                continue
+            for part in tiles(len(rows), 4):
+                block = np.ascontiguousarray(labels[part], dtype=np.int32)
+                _native.serial("fissure_save", self.file.fileno(), self.end + (at + part.start) * 4, block.nbytes, block)
+            at += len(self.item)
+        child.labels_ = child._candidate_labels = None
+
+    def outputs(self, c, child):
+        start, end = map(int, self.start[c:c + 2])
+        if self.file is None:
+            rows = self.item[start:end]
+            small = child.labels_ if child._candidate_labels is None else child._candidate_labels
+            yield rows, child.labels_, small, self.owner, rows
+            return
+
+        def read(origin, first, count, dtype):
+            values = np.empty(count, dtype=dtype)
+            offset = origin + first * values.itemsize
+            _native.serial("fissure_unstage", self.file.fileno(), offset, values.nbytes, values)
+            return values
+
+        for part in tiles(end - start, 8):
+            a, n = start + part.start, part.stop - part.start
+            rows = self.item[a:a + n]
+            owner = read(self.item.nbytes, a, n, self.owner_dtype)
+            labels = read(self.end, a, n, np.int32)
+            small = read(self.end, a + len(self.item), n, np.int32) if self.fine[c] else labels
+            yield rows, labels, small, owner, None
+            _native.retire_index(rows)
 
 
 class Fissure:
@@ -577,7 +676,13 @@ class Fissure:
             # Markov chain: each connected component has zero transition
             # rate to all others and is inferred on its own support.
             del x, graph, spread
-            return self._fit_components(array, index, owner, _canonical_order(cc, sites, count)[0][cc], pages)
+            component = _canonical_order(cc, sites, count)[0][cc]
+            paged = pages and index is None and _native.RowStore.mapped(array)
+            separate = paged and len(owner) * np.dtype(np.uint32).itemsize > _native.RowStore.capacity
+            with tempfile.TemporaryFile() if separate else nullcontext() as file:
+                members = _ComponentRows(owner, component, n_cc, file)
+                del owner
+                return self._fit_components(array, index, members, component, paged)
 
         pilot = graph.propose()
         proposal = graph.refine(pilot)
@@ -594,6 +699,7 @@ class Fissure:
             # Blocks point back at their rows. Break the cycle before the
             # next component needs this space for its input.
             x._held.clear()
+            x._charts.clear()
         del graph, x
         z, tree, mass, centres, scores = _hierarchy(z, sites, count, links, volume)
         self._report(n, candidates, tested, z, tree, mass, centres, scores)
@@ -673,13 +779,19 @@ class Fissure:
         size = array.itemsize * d
         width = max(1, _TILE // size)
         spill = size * len(rows) > _native.RowStore.capacity
+        if spill and int(rows[-1]) - int(rows[0]) + 1 == len(rows):
+            # An entire contiguous interval is already a stable file view.
+            packed = array[int(rows[0]):int(rows[-1]) + 1]
+            self._fit(packed, None)
+            self._reindex(packed, array, rows)
+            return
         with tempfile.TemporaryFile() if spill else nullcontext() as file:
             if not spill:
                 packed = np.empty(shape, dtype=array.dtype)
             first = 0
             while first < len(rows):
                 begin = int(rows[first])
-                last = np.searchsorted(rows, np.uint64(begin + width))
+                last = np.searchsorted(rows, np.uint32(min(begin + width, _native.OWN)))
                 part = array[begin:int(rows[last-1]) + 1]
                 try:
                     batch = part if last-first == len(part) else part[rows[first:last] - begin]
@@ -697,14 +809,11 @@ class Fissure:
             self._fit(packed, None)
             self._reindex(packed, array, rows)
 
-    def _fit_components(self, array, index, owner, component, pages):
+    def _fit_components(self, array, index, members, component, paged):
         """Fit every disconnected component on its own rows and join the hierarchies."""
-        n, n_cc = len(owner), int(component.max()) + 1
-        start, item = np.empty(n_cc + 1, np.int64), np.empty(n, np.uint32)
-        _native.serial("fissure_partition", n, owner, component, n_cc, start, item)
+        start, item = members.start, members.item
+        n, n_cc = len(item), len(start) - 1
         children = [Fissure(device=self.device) for _ in range(n_cc)]
-
-        paged = pages and index is None and _native.RowStore.mapped(array)
 
         def fit(c):
             rows = item[start[c]:start[c + 1]]
@@ -715,6 +824,7 @@ class Fissure:
                 children[c]._fit_page(array, rows)
             else:
                 children[c]._fit(array, rows if index is None else index[rows])
+            members.hold(c, rows, children[c])
 
         # Room for one connected table and the graph of a second: while one is cut
         # into proposals, mostly on one thread, the other keeps the processors busy.
@@ -723,12 +833,20 @@ class Fissure:
         need = _memory(np.minimum(sizes, CAPACITY), d)
         room = _memory(CAPACITY, d) + _memory(CAPACITY, 1) + _TILE
         slots = _native.threads()
+        if paged:
+            # Each spilled child opens RowPages/BlockStore I/O windows (~3 * RowStore.capacity).
+            need = need + np.where(sizes * (array.itemsize * d) > _native.RowStore.capacity, 3 * _native.RowStore.capacity, 0)
         if self._device_resolved_ == "cuda":
             need = need + sizes * (48 + (array.itemsize * d if paged else 0))
             room = max(room, slots * 16 * _TILE)
+        if paged:
+            # Respect host/cgroup memory ceiling so concurrent paged children never exceed 50% of free RAM.
+            avail = _available_memory()
+            if avail is not None:
+                room = min(room, max(int(need.min()), avail // 2))
         # No schedule can be fitting more jobs than the smallest ones
         # whose combined request fits. A worker itself is a caller.
-        most = max(1, min(slots, int(np.count_nonzero(np.cumsum(np.sort(need)) <= room))))
+        most = _parallelism(need, room)
         remaining = n_cc
         accounting = threading.Lock()
 
@@ -754,6 +872,8 @@ class Fissure:
         with tempfile.TemporaryFile() if transpose else nullcontext() as staged:
             if staged is not None:
                 _native.call("fissure_stage", _native.Source(array).ref, start, item, n_cc, staged.fileno())
+                if members.file is not None:
+                    _native.retire_index(item)
             _side_by_side(run, need, room)
         leaf_maps, tree, mass, centres_raw, scores, cand_maps, cand_joins, cand_margins, cand_raw = _compose_components(
             children, self._origin_, self._scale_, self._mean_
@@ -768,12 +888,12 @@ class Fissure:
             self._candidate_labels = np.empty(n, dtype=np.min_scalar_type(candidates - 1))
             self._candidate_labels_ref = np.full(len(component), candidates, dtype=np.int32)
         for c, child in enumerate(children):
-            rows = item[start[c]:start[c + 1]]
-            self.labels_[rows] = leaf_maps[c][child.labels_]
-            if cand_joins is not None:
-                fine = cand_maps[c][child.labels_ if child._candidate_labels is None else child._candidate_labels]
-                self._candidate_labels[rows] = fine
-                _native.serial("fissure_least", len(rows), rows, owner, fine.astype(np.int32), self._candidate_labels_ref)
+            for rows, labels, local, owners, position in members.outputs(c, child):
+                self.labels_[rows] = leaf_maps[c][labels]
+                if cand_joins is not None:
+                    fine = cand_maps[c][local]
+                    self._candidate_labels[rows] = fine
+                    _native.serial("fissure_least", len(rows), position, owners, fine.astype(np.int32), self._candidate_labels_ref)
             # The observations' own labels are kept once, at the top.
             child.labels_ = child._candidate_labels = None
         self._is_megascale |= any(c._is_megascale for c in children)

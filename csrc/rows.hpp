@@ -210,19 +210,19 @@ inline void canonical_order(const Source& s, u32* order, u8* repeated, int threa
 // canonical order; `pilot` holds h of their positions. Fills `chosen` with the
 // positions of the capacity landmarks, ascending.
 inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 capacity, i64* chosen, int threads, RowPages* pages = nullptr,
-                      const i64* starts = nullptr, PilotCover* cover = nullptr) {
+                      const i64* offsets = nullptr, PilotCover* cover = nullptr) {
+  const AtomStarts starts{offsets, pages && pages->runs.present() ? &pages->runs : nullptr};
   std::vector<i64> pilot(static_cast<std::size_t>(h));
   for (i64 p = 0; p < h; ++p) {
     pilot[static_cast<std::size_t>(p)] = static_cast<i64>(static_cast<unsigned __int128>(2 * p + 1) * static_cast<unsigned __int128>(atoms) / static_cast<unsigned __int128>(2 * h));
   }
-  Buffer<u16> chart(atoms);
+  PilotChart chart(atoms, h);
   Buffer<float> value(atoms);
   {
     std::vector<u32> seed, atom;
-    Source ref = select(
-        s, h, [&](i64 p) { return rows[pilot[static_cast<std::size_t>(p)]]; }, seed);
     Buffer<u8> copy;
-    if (pages) ref = pages->selected(s, starts, pilot.data(), h, copy, threads);
+    Source ref = pages ? pages->selected(s, starts, pilot.data(), h, copy, threads)
+                       : select(s, h, [&](i64 p) { return rows[pilot[static_cast<std::size_t>(p)]]; }, seed);
     const bool grouped = ref.device && ref.dtype == kF32 && atoms >= capacity;
     Ranking want;
     want.k = 1;
@@ -230,7 +230,7 @@ inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 ca
       nearest(
           ref, query, &want, 1, threads,
           [&](int, i64 i, const u32* id, const double* d2, i64) {
-            chart[first + i] = static_cast<u16>(id[0]);
+            chart.set(first + i, id[0]);
             value[first + i] = static_cast<float>(std::sqrt(d2[0]));
           },
           grouped);
@@ -324,10 +324,11 @@ inline void landmarks(const Source& s, const u32* rows, i64 atoms, i64 h, i64 ca
 // radii follow the canonical order of the cells, and so does `place`: the row of
 // the matrix that is a cell, or kOwn plus a row of `table`, where the means of
 // larger cells go in the caller's units. With `whole` every cell gets a row.
-void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms, i64 observations, const i64* chosen, i64 capacity, bool whole,
+void quadrature(const Source& s, const u32* order, const i64* offsets, i64 atoms, i64 observations, const i64* chosen, i64 capacity, bool whole,
                 double* table, u32* place, i64* mass, double* spread, u16* owner, int threads, RowPages* pages = nullptr,
                 PilotCover* cover = nullptr) {
   const i64 d = s.d;
+  const AtomStarts starts{offsets, pages && pages->runs.present() ? &pages->runs : nullptr};
   auto row = [&](i64 a) { return order[starts ? starts[a] : a]; };
   auto weight = [&](i64 a) { return starts ? (a + 1 < atoms ? starts[a + 1] : observations) - starts[a] : i64{1}; };
   // Membership is accumulated in canonical order, even when the source
@@ -337,10 +338,11 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
   Buffer<double> radius(capacity), inner(capacity);
   Buffer<i64> own(capacity), first_atom(capacity), distinct(capacity);
   std::vector<u32> seed, rest, other;
-  Source ref = select(
-      s, capacity, [&](i64 c) { return row(chosen[c]); }, seed);
   Buffer<u8> copy;
-  if (pages) ref = pages->selected(s, starts, chosen, capacity, copy, threads);
+  // A paged reference is already in canonical storage. Do not also fault
+  // thousands of unrelated pages of the original permutation into memory.
+  Source ref = pages ? pages->selected(s, starts, chosen, capacity, copy, threads)
+                     : select(s, capacity, [&](i64 c) { return row(chosen[c]); }, seed);
   const bool grouped = cover && ref.device && gpu_pays(static_cast<double>(atoms - capacity) * capacity * d);
   Ranking want;
   want.k = 1;
@@ -431,7 +433,7 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
     double* m = table + c * d;
     inner[c] /= static_cast<double>(own[c]);
     radius[c] = squared_norm(m, d);
-    const auto first = row(first_atom[c]);
+    const u32 first = distinct[c] == 1 ? row(first_atom[c]) : 0;
     if (!whole && distinct[c] == 1) {
       entry[c] = s.index ? s.index[first] : first;
       continue;
@@ -464,13 +466,23 @@ void quadrature(const Source& s, const u32* order, const i64* starts, i64 atoms,
     mass[c] = own[from];
     spread[c] = inner[from];
   }
-  parallel_for(atoms, 1 << 16, threads, [&](i64 a, i64 b, int) {
-    for (i64 i = a; i < b; ++i) {
-      const u16 c = position[cell[i]];
-      const i64 lo = starts ? starts[i] : i;
-      for (i64 t = lo; t < lo + weight(i); ++t) owner[order[t]] = c;
-    }
-  });
+  const bool separate = pages && pages->separate();
+  if (separate) pages->release();
+  const i64 window = separate ? RowPages::kBytes / sizeof(u32) : observations;
+  for (i64 first = 0; first < observations; first += window) {
+    const i64 length = std::min(window, observations - first);
+    parallel_for(length, 1 << 16, threads, [&](i64 a, i64 b, int) {
+      const i64 end = first + b;
+      i64 t = first + a, i = starts.atom(t, atoms);
+      while (t < end) {
+        const u16 c = position[cell[i]];
+        const i64 finish = starts ? (i + 1 == atoms ? end : std::min(end, starts[i + 1])) : t + 1;
+        while (t < finish) owner[order[t++]] = c;
+        ++i;
+      }
+    });
+    if (separate) RowPages::retire(order + first, length * sizeof(u32));
+  }
 }
 
 // Count-weighted sums of the rows of every group, each in row order.

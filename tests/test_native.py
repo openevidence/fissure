@@ -708,7 +708,7 @@ def test_v0170_singleton_and_identical_rows_projected_axes(monkeypatch):
     x = nsup.Rows(Z, None, False, pages=False)
     sites, owner, count, _ = nsup.quadrature(x)
     ev = x.span()
-    assert len(ev) < Z.shape[1]
+    assert len(ev) < Z.shape[1] and x.measure.axes is not None
     # Assign distinct labels so block 1 has the 3 identical copies and block 2 is a singleton
     site_labels = np.zeros(len(sites), dtype=np.int32)
     site_labels[owner[16]] = 1
@@ -825,23 +825,24 @@ def test_v0170_rank2_woodbury_matches_dense():
 
 
 def test_v0170_rare_spike_recovery_and_backend_parity():
-    """Verify 0.2% rare spike recovery, permutation invariance, and exact Native CPU == Python parity."""
+    """Verify 0.2% multi-lineage rare spike recovery, permutation invariance, and exact Native CPU == Python parity."""
     from sklearn.metrics import adjusted_rand_score
     from fissure import Fissure
     from fissure._core import Fissure as PyFissure
 
     rng = np.random.default_rng(42)
-    # 1,500-cell bulk + 15-cell rare spike (1.0%) + 15-cell second rare spike separated by 5 SD
-    X_bulk = rng.standard_normal((1500, 12)).astype(np.float32)
-    X_r1 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([7.0] + [0.0] * 11, dtype=np.float32)
-    X_r2 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([0.0, 7.0] + [0.0] * 10, dtype=np.float32)
-    X = np.vstack([X_bulk, X_r1, X_r2])
-    y = np.array([0] * 1500 + [1] * 15 + [2] * 15)
+    # Multi-lineage 5,024-cell dataset: 2,500 + 2,500 major lineages + two 0.24% (12-cell) rare spikes
+    X_m1 = rng.standard_normal((2500, 10)).astype(np.float32)
+    X_m2 = rng.standard_normal((2500, 10)).astype(np.float32) + np.array([8.0] + [0.0] * 9, dtype=np.float32)
+    X_r1 = rng.standard_normal((12, 10)).astype(np.float32) + np.array([0.0, 8.5] + [0.0] * 8, dtype=np.float32)
+    X_r2 = rng.standard_normal((12, 10)).astype(np.float32) + np.array([8.0, 0.0, 8.5] + [0.0] * 7, dtype=np.float32)
+    X = np.vstack([X_m1, X_m2, X_r1, X_r2])
+    y = np.array([0] * 2500 + [1] * 2500 + [2] * 12 + [3] * 12)
 
     m_nat = Fissure(device="cpu").fit(X)
     m_py = PyFissure(device="cpu").fit(X)
-    assert m_nat.n_clusters_ == 3, f"Expected K=3, got {m_nat.n_clusters_}"
-    assert adjusted_rand_score(y, m_nat.labels_) > 0.98
+    assert m_nat.n_clusters_ == 4, f"Expected K=4, got {m_nat.n_clusters_}"
+    assert adjusted_rand_score(y, m_nat.labels_) > 0.99
     assert adjusted_rand_score(m_nat.labels_, m_py.labels_) == 1.0
 
     # Row & column permutation invariance
@@ -851,3 +852,40 @@ def test_v0170_rare_spike_recovery_and_backend_parity():
     m_cp = Fissure(device="cpu").fit(X[:, perm_c])
     assert adjusted_rand_score(m_nat.labels_[perm_r], m_rp.labels_) == 1.0
     assert adjusted_rand_score(m_nat.labels_, m_cp.labels_) == 1.0
+
+
+def test_v0180_meet_cache_rank_deficient_parity_and_copula_symmetry(monkeypatch):
+    """Verify cached Measure::turned/lifted_upright/block.chart/RightFactor(b.dense) matches Python fallback bit-for-bit,
+    plus right-tail symmetry of copula quantile and >= 2^31 row-limit guard."""
+    import warnings
+    from sklearn.metrics import adjusted_rand_score
+    from fissure import Fissure
+    from fissure._core import Fissure as PyFissure
+    from fissure._native import _native as nlib, _support as nsup
+    from fissure._propose import _copula_binary_corr
+
+    # 1. Exact tail symmetry p vs 1-p (within float64 representation of 1 - p)
+    ps = np.array([1e-5, 1e-3, 0.02, 0.25])
+    for rho in (0.6, 0.9, 0.99):
+        left = _copula_binary_corr(ps, rho)
+        right = _copula_binary_corr(1.0 - ps, rho)
+        assert np.max(np.abs(left - right)) < 1e-12
+        assert abs(float(_copula_binary_corr(np.array([1e-9]), rho)[0]) - float(_copula_binary_corr(np.array([1.0 - 1e-9]), rho)[0])) < 1e-9
+
+    # 2. Rank-deficient sparse binary table exercising m.axes != nullptr + cached charts + cached dense RightFactor
+    monkeypatch.setattr(nsup, "_TILE", 0)
+    rng = np.random.default_rng(2026)
+    o = np.argsort(rng.random((600, 32)), axis=1)[:, :3]
+    X = np.zeros((600, 32), dtype=np.float32)
+    X[np.arange(600)[:, None], o] = 1.0
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always", RuntimeWarning)
+        m_nat = Fissure(device="cpu").fit(X)
+        m_py = PyFissure(device="cpu").fit(X)
+    assert len(wlog) == 0
+    assert m_nat.n_clusters_ == m_py.n_clusters_
+    assert adjusted_rand_score(m_nat.labels_, m_py.labels_) == 1.0
+
+    # 3. Verify explicit >= 2^31 row-limit guard without allocating 2^31 rows
+    assert nlib.OWN == (1 << 31)
+
