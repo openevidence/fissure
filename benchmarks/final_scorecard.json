@@ -29,23 +29,23 @@
       "N": 32472,
       "methods": {
         "fissure_cpu": {
-          "ari": 0.4717,
+          "ari": 0.5524,
           "gpu_cpu_ari": 1.0,
-          "k_pred": 39,
-          "nmi": 0.7196,
+          "k_pred": 43,
+          "nmi": 0.7435,
           "noise_frac": 0.0,
           "rare_f1": 0.8043,
-          "time_s": 1.23,
-          "macro_f1": 0.6396
+          "time_s": 3.4,
+          "macro_f1": 0.6969
         },
         "fissure_gpu": {
-          "ari": 0.4717,
-          "k_pred": 39,
-          "nmi": 0.7196,
+          "ari": 0.5524,
+          "k_pred": 43,
+          "nmi": 0.7435,
           "noise_frac": 0.0,
           "rare_f1": 0.8043,
-          "time_s": 2.33,
-          "macro_f1": 0.6396
+          "time_s": 3.58,
+          "macro_f1": 0.6969
         },
         "hdbscan_15": {
           "ari": 0.2135,
@@ -119,23 +119,23 @@
       "N": 16382,
       "methods": {
         "fissure_cpu": {
-          "ari": 0.4337,
+          "ari": 0.4157,
           "gpu_cpu_ari": 1.0,
-          "k_pred": 27,
-          "nmi": 0.7028,
+          "k_pred": 36,
+          "nmi": 0.693,
           "noise_frac": 0.0,
-          "rare_f1": 0.4204,
-          "time_s": 0.46,
-          "macro_f1": 0.5845
+          "rare_f1": 0.4325,
+          "time_s": 1.7,
+          "macro_f1": 0.5969
         },
         "fissure_gpu": {
-          "ari": 0.4337,
-          "k_pred": 27,
-          "nmi": 0.7028,
+          "ari": 0.4157,
+          "k_pred": 36,
+          "nmi": 0.693,
           "noise_frac": 0.0,
-          "rare_f1": 0.4204,
-          "time_s": 1.23,
-          "macro_f1": 0.5845
+          "rare_f1": 0.4325,
+          "time_s": 1.95,
+          "macro_f1": 0.5969
         },
         "hdbscan_15": {
           "ari": 0.1113,
@@ -209,23 +209,23 @@
       "N": 2730,
       "methods": {
         "fissure_cpu": {
-          "ari": 0.2314,
+          "ari": 0.1695,
           "gpu_cpu_ari": 1.0,
-          "k_pred": 6,
-          "nmi": 0.5102,
+          "k_pred": 4,
+          "nmi": 0.427,
           "noise_frac": 0.0,
           "rare_f1": 0.0216,
-          "time_s": 0.1,
-          "macro_f1": 0.3611
+          "time_s": 0.19,
+          "macro_f1": 0.2804
         },
         "fissure_gpu": {
-          "ari": 0.2314,
-          "k_pred": 6,
-          "nmi": 0.5102,
+          "ari": 0.1695,
+          "k_pred": 4,
+          "nmi": 0.427,
           "noise_frac": 0.0,
           "rare_f1": 0.0216,
-          "time_s": 0.39,
-          "macro_f1": 0.3611
+          "time_s": 0.5,
+          "macro_f1": 0.2804
         },
         "hdbscan_15": {
           "ari": 0.2382,
@@ -305,7 +305,7 @@
           "nmi": 0.9191,
           "noise_frac": 0.0,
           "rare_f1": 0.9286,
-          "time_s": 0.09,
+          "time_s": 0.18,
           "macro_f1": 0.9546
         },
         "fissure_gpu": {
@@ -314,7 +314,7 @@
           "nmi": 0.9191,
           "noise_frac": 0.0,
           "rare_f1": 0.9286,
-          "time_s": 0.39,
+          "time_s": 0.47,
           "macro_f1": 0.9546
         },
         "hdbscan_15": {
@@ -388,23 +388,25 @@
   "date": "2026-12-26",
   "dev_fissure_cpu": {
     "fmnist_70k": {
-      "ari": 0.4677,
+      "ari": 0.4451,
       "gpu_cpu_ari": 1.0,
-      "k_pred": 9,
-      "nmi": 0.6653,
+      "k_pred": 10,
+      "nmi": 0.6591,
       "noise_frac": 0.0,
-      "time_s": 6.24,
-      "macro_f1": 0.6097
+      "time_s": 7.13,
+      "macro_f1": 0.6101,
+      "k": 10
     },
     "heart_60k": {
-      "ari": 0.1628,
+      "ari": 0.2348,
       "gpu_cpu_ari": 1.0,
-      "k_pred": 44,
-      "nmi": 0.5734,
+      "k_pred": 54,
+      "nmi": 0.6,
       "noise_frac": 0.0,
-      "rare_f1": 0.2764,
-      "time_s": 6.29,
-      "macro_f1": 0.2853
+      "rare_f1": 0.3023,
+      "time_s": 6.34,
+      "macro_f1": 0.3135,
+      "k": 54
     },
     "hierarchical_tree_30k": {
       "ari": 1.0,
@@ -418,33 +420,36 @@
       "time_s": 1.16
     },
     "hydra_22k": {
-      "ari": 0.6601,
+      "ari": 0.6565,
       "gpu_cpu_ari": 1.0,
-      "k_pred": 34,
-      "nmi": 0.8435,
+      "k_pred": 31,
+      "nmi": 0.8367,
       "noise_frac": 0.0,
-      "rare_f1": 0.7283,
-      "time_s": 1.95,
-      "macro_f1": 0.7525
+      "rare_f1": 0.607,
+      "time_s": 2.41,
+      "macro_f1": 0.6881,
+      "k": 31
     },
     "immune_33k": {
-      "ari": 0.4266,
+      "ari": 0.4376,
       "gpu_cpu_ari": 1.0,
-      "k_pred": 39,
-      "nmi": 0.6931,
+      "k_pred": 40,
+      "nmi": 0.6968,
       "noise_frac": 0.0,
-      "rare_f1": 0.7273,
-      "time_s": 1.99,
-      "macro_f1": 0.594
+      "rare_f1": 0.7281,
+      "time_s": 3.18,
+      "macro_f1": 0.6006,
+      "k": 40
     },
     "mnist_70k": {
-      "ari": 0.9127,
+      "ari": 0.9176,
       "gpu_cpu_ari": 1.0,
-      "k_pred": 11,
-      "nmi": 0.9011,
+      "k_pred": 10,
+      "nmi": 0.9049,
       "noise_frac": 0.0,
-      "time_s": 5.1,
-      "macro_f1": 0.9589
+      "time_s": 5.49,
+      "macro_f1": 0.9616,
+      "k": 10
     },
     "multiscale_imbalanced_40k": {
       "ari": 1.0,
@@ -511,21 +516,23 @@
   },
   "dev_fissure_gpu": {
     "fmnist_70k": {
-      "ari": 0.4677,
-      "k_pred": 9,
-      "nmi": 0.6653,
+      "ari": 0.4451,
+      "k_pred": 10,
+      "nmi": 0.6591,
       "noise_frac": 0.0,
-      "time_s": 5.18,
-      "macro_f1": 0.6097
+      "time_s": 6.29,
+      "macro_f1": 0.6101,
+      "k": 10
     },
     "heart_60k": {
-      "ari": 0.1628,
-      "k_pred": 44,
-      "nmi": 0.5734,
+      "ari": 0.2348,
+      "k_pred": 54,
+      "nmi": 0.6,
       "noise_frac": 0.0,
-      "rare_f1": 0.2764,
-      "time_s": 5.32,
-      "macro_f1": 0.2853
+      "rare_f1": 0.3023,
+      "time_s": 5.83,
+      "macro_f1": 0.3135,
+      "k": 54
     },
     "hierarchical_tree_30k": {
       "ari": 1.0,
@@ -538,30 +545,33 @@
       "time_s": 2.22
     },
     "hydra_22k": {
-      "ari": 0.6601,
-      "k_pred": 34,
-      "nmi": 0.8435,
+      "ari": 0.6565,
+      "k_pred": 31,
+      "nmi": 0.8367,
       "noise_frac": 0.0,
-      "rare_f1": 0.7283,
-      "time_s": 1.83,
-      "macro_f1": 0.7525
+      "rare_f1": 0.607,
+      "time_s": 2.47,
+      "macro_f1": 0.6881,
+      "k": 31
     },
     "immune_33k": {
-      "ari": 0.4266,
-      "k_pred": 39,
-      "nmi": 0.6931,
+      "ari": 0.4376,
+      "k_pred": 40,
+      "nmi": 0.6968,
       "noise_frac": 0.0,
-      "rare_f1": 0.7273,
-      "time_s": 2.08,
-      "macro_f1": 0.594
+      "rare_f1": 0.7281,
+      "time_s": 3.2,
+      "macro_f1": 0.6006,
+      "k": 40
     },
     "mnist_70k": {
-      "ari": 0.9127,
-      "k_pred": 11,
-      "nmi": 0.9011,
+      "ari": 0.9176,
+      "k_pred": 10,
+      "nmi": 0.9049,
       "noise_frac": 0.0,
-      "time_s": 3.2,
-      "macro_f1": 0.9589
+      "time_s": 3.68,
+      "macro_f1": 0.9616,
+      "k": 10
     },
     "multiscale_imbalanced_40k": {
       "ari": 1.0,
@@ -628,16 +638,16 @@
     "trachea_gse103354": {
       "D": 50,
       "N": 7193,
-      "ari": 0.8109,
+      "ari": 0.8064,
       "ionocyte_30refits_found": "30/30",
       "ionocyte_30refits_min_med": [
         0.72,
         0.762
       ],
       "ionocyte_f1": 0.7619,
-      "k_pred": 9,
+      "k_pred": 8,
       "neuroendocrine_f1": 0.8434,
-      "nmi": 0.7553,
+      "nmi": 0.7485,
       "tuft_f1": 0.8811
     }
   },
@@ -799,9 +809,9 @@
       "min_k": 8
     },
     "heart_60k": {
-      "max_k": 46,
-      "median_ari": 0.1623,
-      "min_k": 42
+      "max_k": 57,
+      "median_ari": 0.2354,
+      "min_k": 52
     },
     "human_lung": {
       "max_k": 37,
@@ -841,9 +851,9 @@
   },
   "subsample_stability_99pct_10x": {
     "heart_60k": {
-      "max_k": 46,
-      "median_ari": 0.1623,
-      "min_k": 42
+      "max_k": 57,
+      "median_ari": 0.2354,
+      "min_k": 52
     },
     "human_lung": {
       "max_k": 37,
@@ -876,7 +886,7 @@
       "min_k": 8
     }
   },
-  "version": "0.18.0",
+  "version": "0.19.0",
   "open17_v0170": {
     "composite": 0.783219,
     "mean_ari": 0.75698,
@@ -898,6 +908,35 @@
       "phenograph": 0.464,
       "leiden_default": 0.497,
       "fissure_v0170": 0.572815
+    }
+  },
+  "open17_v0190": {
+    "composite": 0.790382,
+    "mean_ari": 0.766393,
+    "mean_nmi": 0.806064,
+    "mean_macro_f1": 0.798691,
+    "mean_rare_f1_5sets": 0.57364,
+    "mean_k_error": 0.304257,
+    "n_collapsed": 0,
+    "ood_5pair_auroc": 0.848786,
+    "rare_5sets": {
+      "zheng_facs_rare_0p2pct": 0.876263,
+      "zheng_facs_rare_0p5pct": 0.965241,
+      "zheng2017_pbmc68k": 0.414293,
+      "davie2018_drosophila_57k": 0.379093,
+      "macosko2015_retina": 0.233308
+    },
+    "nulls": {
+      "kofn_36_fp": 0,
+      "multi_onehot_24_fp": 0,
+      "multi_onehot_252_fp": 0,
+      "kofn_138_fp": 0,
+      "curve50d_5k_10_fp": 0,
+      "cd14_40_fp": 0,
+      "poisson_24_fp": 0,
+      "swiss_roll_5_fp": 0,
+      "onehot_12_fp": 0,
+      "const_density_6_fp": 0
     }
   }
 }

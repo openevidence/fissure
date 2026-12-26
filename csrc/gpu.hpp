@@ -142,8 +142,6 @@ class Gpu : public detail::Driver {
     kHeatProduct,
     kFlux,
     kAcross,
-    kMetricRows,
-    kMetricSums,
     kBlockPage,
     kPieceMean,
     kBlockMean,
@@ -195,8 +193,8 @@ class Gpu : public detail::Driver {
         "digits",          "stripe_best",  "stripe_kth",    "stripe_emit",  "refine",       "invert_rank",  "number_links", "locate_links",
         "transpose_links", "outer_area",   "inner_area",    "meet_sort",    "meet_offset",  "meet_back",    "meet_row",     "meet_pairs",
         "meet_distance",   "mode_scale",   "mode_times",    "mode_off",     "mode_first",   "mode_last",    "mode_test",    "mode_mix",
-        "heat_repack",     "heat_product", "flux",          "across",       "metric_rows",  "metric_sums", "block_page",
-        "piece_mean",      "block_mean",   "piece_moments", "block_moments", "block_scatter", "piece_forms"};
+        "heat_repack",     "heat_product", "flux",          "across",       "block_page",   "piece_mean",   "block_mean",   "piece_moments",
+        "block_moments",   "block_scatter", "piece_forms"};
     ready_ = open() && !init(0) && !device(&device_id, 0) && !retain(&context_, device_id) && !current(context_) &&
              !load(&module, detail::kKernels, 0, nullptr, nullptr);
     // Default per-block limit: no opt-in to an enlarged shared region.

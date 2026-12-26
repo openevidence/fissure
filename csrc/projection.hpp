@@ -23,8 +23,6 @@ class Projection {
     if (storage_) rows_ = storage_->view;
     const i64 words = 4 * 2 * half + 3 * d_ + 2 * k + (n + 255) / 256 + 2;
     if (static_cast<double>(left) < sizeof(double) * (static_cast<double>(n) * ((storage_ ? 0 : d_) + 2) + words) + kSend) throw std::bad_alloc();
-    where_.reset(n_);
-    for (i64 i = 0; i < n_; ++i) where_[rows[i]] = static_cast<u32>(i);
     if (!storage_) data_ = Remote(gpu_, bytes(n_ * d_), false);
     fixed_ = Remote(gpu_, bytes(n_), false);
     keys_ = Remote(gpu_, bytes(n_), false);
@@ -87,75 +85,6 @@ class Projection {
     for (i64 i = 0; i < pieces; ++i) out[4 + (i >= first)] += cube_.as<double>()[i];
   }
 
-  // Reuse the projection matrix for both partitions. Each pass has its
-  // own mean and coordinates; only the row storage is common.
-  template <class Blocks, class Metric>
-  bool whitened(const Blocks& blocks, i64 k, const double* mean, const Metric& metric, double* second, double* fourth) {
-    constexpr i64 piece = 256;
-    const i64 shared = 32 * (d_ + std::max<i64>(d_, 24)) * sizeof(double);
-    if (shared > gpu_.block_bytes()) return false;
-    i64 pieces = 0;
-    for (i64 j = 0; j < k; ++j) pieces += (blocks.start[j + 1] - blocks.start[j] + piece - 1) / piece;
-    // Results are pairs of doubles; the packed input ends on a word.
-    // Align the output for the device's 16-byte vector store.
-    const i64 head = (metric.stored() + d_ * k + pieces + 1) / 2 * 2;
-    if (bytes(head + 2 * pieces) > kSend) return false;
-    gpu_.attach();
-    // keys_ is also used for line projections. At this stage it holds
-    // (block in physical order, physical row in canonical block order).
-    Buffer<u32> map(2 * n_);
-    for (i64 b = 0; b < k; ++b) {
-      for (i64 j = blocks.start[b]; j < blocks.start[b + 1]; ++j) {
-        const u32 at = where_[blocks.item[j]];
-        map[2 * static_cast<i64>(at)] = static_cast<u32>(b);
-        map[2 * j + 1] = at;
-      }
-    }
-    for (i64 t = 0; t < n_; t += kSend / 8) {
-      const i64 count = std::min(n_ - t, kSend / 8);
-      std::copy_n(map.data() + 2 * t, 2 * count, page_.as<u32>());
-      Gpu::check(gpu_.upload(keys_.at + bytes(t), page_.host, bytes(count), stream_));
-      wait();
-    }
-    i32 d = static_cast<i32>(d_), r = 0;
-    double root = 0.0;
-    metric.write(page_.as<double>(), r, root);
-    std::copy_n(mean, d_ * k, page_.as<double>() + metric.stored());
-    u32* spans = page_.as<u32>() + 2 * (head - pieces);
-    i64 q = 0;
-    for (i64 j = 0; j < k; ++j) {
-      for (i64 t = blocks.start[j]; t < blocks.start[j + 1]; t += piece, ++q) {
-        spans[2 * q] = static_cast<u32>(t);
-        spans[2 * q + 1] = static_cast<u32>(std::min(t + piece, blocks.start[j + 1]));
-      }
-    }
-    send(page_, bytes(head));
-    auto mu = page_.at + bytes(metric.stored()), range = page_.at + bytes(head - pieces), out = page_.at + bytes(head);
-    void* first[] = {&data_.at, &n_, &keys_.at, &page_.at, &mu, &d, &r, &root, &fixed_.at, &rows_};
-    gpu_.run(Gpu::kMetricRows, stream_, static_cast<unsigned>((n_ + 31) / 32), 1, static_cast<unsigned>(shared), first);
-    void* last[] = {&fixed_.at, &keys_.at, &range, &pieces, &out};
-    gpu_.run(Gpu::kMetricSums, stream_, static_cast<unsigned>((pieces + 255) / 256), 1, 0, last);
-    Gpu::check(gpu_.download(page_.host, out, bytes(2 * pieces), stream_));
-    wait();
-    q = 0;
-    const double* partial = page_.as<double>();
-    for (i64 j = 0; j < k; ++j) {
-      double s = 0.0, f = 0.0;
-      for (i64 t = blocks.start[j]; t < blocks.start[j + 1]; t += piece, ++q) {
-        s += partial[2 * q];
-        f += partial[2 * q + 1];
-      }
-      if (blocks.start[j + 1] - blocks.start[j] <= 1) {
-        second[j] = 0.0;
-        fourth[j] = 0.0;
-      } else {
-        second[j] = s;
-        fourth[j] = f;
-      }
-    }
-    return true;
-  }
-
   void fetch(i64 n, const u8* open, Buffer<u64>& key) {
     if (!key.size()) return;
     gpu_.attach();
@@ -187,7 +116,6 @@ class Projection {
   int fine_, half_;
   detail::Queue stream_;
   Remote data_, fixed_, keys_, bins_, cube_, vectors_, page_;
-  Buffer<u32> where_;
   std::shared_ptr<RawBlocks> storage_;
   RawRows rows_{};
   std::vector<i64> start_;

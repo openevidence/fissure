@@ -314,11 +314,9 @@ def _build_graph(x, count, idx, dist, width, population, inverse, state, frozen,
         w.sort_indices()
     v, clock = _jumps(x, w.indptr, w.indices, w.data, count)
     # A coincident-only neighbourhood carries no length information. Give it
-    # the empirical unit of squared length; changing units cancels in c² tau.
+    # the mean squared length of the others.
     positive = v > 0
-    if positive.any():
-        v /= v[positive].mean()
-    v[~positive] = 1.0
+    v[~positive] = v[positive].mean() if positive.any() else 1.0
     squared = 0.5 * (np.repeat(v, np.diff(w.indptr)) + v[w.indices])
     energy = sp.csr_matrix((w.data / squared, w.indices, w.indptr), shape=w.shape)
     variation = sp.csr_matrix((w.data / np.sqrt(squared), w.indices, w.indptr), shape=w.shape)

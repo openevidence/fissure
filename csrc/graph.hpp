@@ -571,7 +571,9 @@ inline void finish_contacts(Contacts& g, const Source& sites, const i64* count, 
     }
   }
   const double mean = moving ? sum / static_cast<double>(moving) : 1.0;
-  for (i64 i = 0; i < n; ++i) g.v[i] = g.v[i] > 0.0 ? g.v[i] / mean : 1.0;
+  for (i64 i = 0; i < n; ++i) {
+    if (!(g.v[i] > 0.0)) g.v[i] = mean;
+  }
 }
 
 // Build the sorted union of ordinary directed lists and evaluate each

@@ -125,7 +125,7 @@ def test_candidates_fit_device_limits(n, m, k, gpu_search):
         np.testing.assert_array_equal(a, b)
 
 
-def test_odd_number_of_metric_pieces(gpu_search):
+def test_odd_number_of_row_pieces(gpu_search):
     # 256 + 257 row pieces. The input before the paired output can end
     # eight bytes short of a vector-store boundary.
     n = 2**17 + 1
@@ -136,11 +136,11 @@ def test_odd_number_of_metric_pieces(gpu_search):
     count = np.bincount(owner).astype(np.int64)
     blocks = rows.moments(owner, labels, count)
     assert rows.projection.handle
-    mean = np.stack([b.mean for b in blocks])
-    metric = native.Metric(rows.pooled(blocks), mean, n)
-    device = rows.whitened(owner, labels, mean, metric)
+    axis = blocks[0].mean - blocks[1].mean
+    along = [b.forms(axis[None])[0] for b in blocks]
+    device = rows.line(*blocks, axis, along)
     rows.projection.close()
-    host = rows.whitened(owner, labels, mean, metric)
+    host = rows.line(*blocks, axis, along)
     for a, b in zip(device, host):
         np.testing.assert_array_equal(a, b)
 
@@ -154,7 +154,7 @@ def test_device_keeps_one_physical_row_table(gpu_search, tmp_path, monkeypatch):
     width = native.call_int("fissure_window")
     monkeypatch.setattr(native.RowStore, "capacity", width)
     # Include scalar tails in the eight-lane dot and residual rows in the
-    # page, moment, form and whitening pieces. Use more than one warp group.
+    # page, moment and form pieces. Use more than one warp group.
     n = width // (8 * d) + 177
     path = tmp_path / "points.npy"
     x = np.lib.format.open_memmap(path, mode="w+", dtype=np.float64, shape=(n, d))
@@ -176,8 +176,7 @@ def test_device_keeps_one_physical_row_table(gpu_search, tmp_path, monkeypatch):
         out = [means, np.stack([b.radial for b in blocks]), np.array([b.trace for b in blocks])]
         for b in blocks:
             out.extend([b.rows, rows.matrix(b), b.forms(directions)])
-        metric = native.Metric(rows.pooled(blocks), means, n)
-        out.extend(rows.whitened(owner, labels, means, metric))
+        out.append(rows.pooled(blocks))
         return out
 
     expected = inspect(Rows(raw, pages=False))

@@ -649,27 +649,20 @@ def test_v080_disconnected_components_context_invariance(tmp_path):
     assert np.array_equal(q.obs["fissure"].astype(int).to_numpy(), mab.labels_[:20])
 
 
-def test_v080_pure_dc_bypass_skewed_200k_and_wishart_small_n():
-    """Skewed 200k Gamma(0.5) stays K=1 and small-N 3-group background produces finite noise."""
+def test_skewed_200k_and_small_n_groups():
+    """Skewed 200k Gamma(0.5) stays K=1 and three groups of 75 rows in 50 dimensions are found."""
     rng = np.random.default_rng(206100)
     X_skew = rng.gamma(0.5, 1.0, size=(200000, 50)).astype(np.float32)
     assert Fissure(device="cpu").fit(X_skew).n_clusters_ == 1
 
-    from fissure import _stats, _support, _graph, _propose
     r_w = np.random.default_rng(2026)
     X_sn = np.vstack([
         r_w.standard_normal((75, 50)) * 0.75 + np.eye(1, 50, i)[0] * 3.2
         for i in range(3)
     ]).astype(np.float32)
-    xr = _support.Rows(X_sn)
-    sites, owner, count = _support.quadrature(xr, "cpu")
-    ev = xr.span()
-    w, _, _, _, _, st = _graph.graph(sites, count, "cpu", len(ev), return_state=True)
-    z0 = _propose.propose(w, st)
-    q0 = _propose.contract(w, z0)
-    v0 = np.asarray(q0.sum(axis=1)).ravel()
-    _, bg = _stats._background(xr, ev, z0, owner, q0, v0, w, state=st)
-    assert isinstance(bg.local_model, dict) and bg.local_model['km'] >= 1 and bg.rank > 0.0
+    small = Fissure(device="cpu").fit(X_sn)
+    assert small.n_clusters_ == 3
+    assert adjusted_rand_score(np.repeat(np.arange(3), 75), small.labels_) > 0.95
 
 
 def test_v080_empty_zero_column_latent_and_tl_integer_depth(tmp_path):
@@ -770,28 +763,6 @@ def test_v080_tl_backed_sparse_and_large_float_non_integer(tmp_path):
         tl.fissure(ad_big, device="cpu")
     assert any(issubclass(w.category, UserWarning) and "layers['counts']" in str(w.message) for w in caught)
     assert ad_big.uns["fissure"]["depth_association"]["source"] == "none"
-
-
-def test_v080_dc_bypass_weak_contact_exact_without_warning():
-    """Verify _dc_bypass preserves exact kappa=1.5 down to w=1e-20 with a heavy dead-end branch."""
-    import warnings
-    from fissure._stats import _dc_bypass
-
-    for w in (1e-3, 1e-12, 1e-16, 1e-20, 1e-30):
-        # Pair (0, 1) linked directly by w and through block 2 by (w, w), plus heavy dead-end 3-4 off block 0
-        links = [
-            {1: w, 2: w, 3: 1.0},
-            {0: w, 2: w},
-            {0: w, 1: w},
-            {0: 1.0, 4: 1.0},
-            {3: 1.0},
-        ]
-        ext = np.array([2.0 * w + 1.0, 2.0 * w, 2.0 * w, 2.0, 1.0], dtype=np.float64)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            kappa = _dc_bypass(links, 0, 1, ext)
-        assert len(caught) == 0, f"Unexpected warning at w={w}: {caught}"
-        assert abs(kappa - 1.5) < 1e-12, f"Expected kappa=1.5 at w={w}, got {kappa}"
 
 
 def test_v080_depth_association_rejects_bool_and_non_numeric_inputs():
@@ -1424,16 +1395,12 @@ def test_v0110_highd_1152_thin_factor_exactness_and_memory():
     fc, dc = make_pair(xc)
     assert fa.scatter is None and fa.factor.shape == (24, d)
 
-    # Exact parity on trace, matvec, quad, inner, gram, join, ridge, chord, adjusted scale
+    # Exact parity on trace, matvec, quad, inner, join, spread distance
     v = rng.standard_normal(d)
-    axes, _ = np.linalg.qr(rng.standard_normal((d, 8)))
-    axes = axes.T
     assert abs(fa.trace() - da.trace()) <= 1e-11
     np.testing.assert_allclose(fa.matvec(v), da.matvec(v), rtol=1e-12, atol=1e-12)
     assert abs(fa.quad(v) - da.quad(v)) <= 1e-11
-    assert abs(fa.inner(fb) - da.inner(db)) <= 1e-10
-    assert abs(fa.inner(db) - da.inner(db)) <= 1e-10
-    np.testing.assert_allclose(fa.gram(axes), da.gram(axes), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose([fa.inner(fb), fa.inner(db)], da.inner(db), rtol=1e-12)
 
     jab_f = fa.join(fb).join(fc)
     jab_d = da.join(db).join(dc)
@@ -1475,8 +1442,11 @@ def test_parallel_pool_abort_kills_busy_workers_without_hang(monkeypatch):
                 os.kill(pid, 0)
             except ProcessLookupError:
                 continue
-            sp = Path(f"/proc/{pid}/stat")
-            if not (sp.exists() and sp.read_text().rsplit(")", 1)[1].split()[0] == "Z"):
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:  # no such file system, or gone since
+                state = "?" if not Path("/proc/self/stat").exists() else "Z"
+            if state != "Z":
                 out.append(pid)
         return out
 
@@ -1614,26 +1584,6 @@ def test_v0120_smalln_khintchine_gabriel_noise_recovery():
     # Single homogeneous heavy-scale small-N null (N=300, d=50) must stay K=1
     X_null = (rng.standard_normal((300, 50)) * rng.lognormal(0.0, 0.25, (300, 1))).astype(np.float32)
     assert Fissure(device="cpu").fit(X_null).n_clusters_ == 1
-
-
-def test_v0120_local_model_exposes_khintchine_gabriel_keys():
-    """Verify Law V _background populates finite noise, variance, rank, and centre cleanly."""
-    from fissure._graph import graph
-    from fissure._propose import contract, propose
-    from fissure._stats import _background
-    from fissure._support import Rows, quadrature
-
-    rng = np.random.default_rng(1302)
-    X = np.vstack([rng.standard_normal((80, 40)), rng.standard_normal((80, 40)) + 4.0]).astype(np.float32)
-    xr = Rows(X)
-    sites, owner, count, spread = quadrature(xr, "cpu", return_spread=True)
-    ev = xr.span()
-    w, _, _, _, _, state = graph(sites, count, "cpu", len(ev), return_state=True, spread=spread)
-    z = propose(w, state)
-    q = contract(w, z)
-    vol = np.asarray(q.sum(axis=1)).ravel()
-    _, bg = _background(xr, ev, z, owner, q, vol, w, state=state)
-    assert isinstance(bg.local_model, dict) and all(k in bg.local_model for k in ('offset2', 'returned', 'gap2', 'beyond')) and bg.variance > 0.0
 
 
 def test_v0120_zero_hash_onehot_and_colperm_invariance():

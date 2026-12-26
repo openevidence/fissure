@@ -85,6 +85,43 @@ extern "C" void fissure_contacts_view(void* handle, i64* nnz, const i64** ptr, c
 }
 extern "C" void fissure_contacts_free(void* handle) { delete static_cast<Contacts*>(handle); }
 
+// The part of the contact measure among some sites, listed in ascending order, with squared lengths times `scale`.
+extern "C" void* fissure_restrict(void* handle, i64 m, const i64* site, double scale, int threads) {
+  auto part = std::make_unique<Contacts>();
+  const int status = guard([&] {
+    const Contacts& g = *static_cast<const Contacts*>(handle);
+    std::vector<i32> rank(static_cast<std::size_t>(g.n), -1);
+    for (i64 t = 0; t < m; ++t) rank[static_cast<std::size_t>(site[t])] = static_cast<i32>(t);
+    part->n = m;
+    part->clock = g.clock;
+    part->ptr.reset(m + 1);
+    part->v.reset(m);
+    parallel_for(m, 1024, threads, [&](i64 a, i64 b, int) {
+      for (i64 t = a; t < b; ++t) {
+        i64 kept = 0;
+        for (i64 p = g.ptr[site[t]]; p < g.ptr[site[t] + 1]; ++p) kept += rank[g.col[p]] >= 0;
+        part->ptr[t + 1] = kept;
+        part->v[t] = g.v[site[t]] * scale;
+      }
+    });
+    for (i64 t = 0; t < m; ++t) part->ptr[t + 1] += part->ptr[t];
+    part->col.reset(std::max<i64>(1, part->ptr[m]));
+    part->w.reset(std::max<i64>(1, part->ptr[m]));
+    parallel_for(m, 1024, threads, [&](i64 a, i64 b, int) {
+      for (i64 t = a; t < b; ++t) {
+        i64 at = part->ptr[t];
+        for (i64 p = g.ptr[site[t]]; p < g.ptr[site[t] + 1]; ++p) {
+          const i32 other = rank[g.col[p]];
+          if (other < 0) continue;
+          part->col[at] = static_cast<u16>(other);
+          part->w[at++] = g.w[p];
+        }
+      }
+    });
+  });
+  return status ? nullptr : part.release();
+}
+
 // Connected components, numbered by smallest site.
 extern "C" i64 fissure_components(i64 n, const i64* ptr, const u16* col, i32* labels, int threads) {
   i64 count = -1;

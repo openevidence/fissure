@@ -44,8 +44,10 @@ NAVY, GOLD, GOLD_INK, TEAL, PLUM = "#2E3B8E", "#E6A020", "#8F5A00", "#0F7D72", "
 GREY, LIGHT, INK, SOFT, CRIMSON, BAND = "#7A7A7A", "#D5D8DE", "#222222", "#555555", "#B8322A", "#F3F4F7"
 HARDWARE = {"l4": ("L4 GPU", NAVY, "o"), "h100": ("H100 GPU", TEAL, "D"), "cpu": ("8-core CPU", PLUM, "s")}
 
+FACES = ["Liberation Sans", "Arial", "Helvetica"]           # same widths, so the layout holds in each of them
+
 mpl.rcParams.update({
-    "font.family": "sans-serif", "font.sans-serif": ["Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"],
+    "font.family": "sans-serif", "font.sans-serif": FACES,
     "font.size": 7, "axes.labelsize": 7.2, "xtick.labelsize": 6.8, "ytick.labelsize": 6.8,
     "axes.linewidth": 0.7, "axes.edgecolor": "#2A2A2A", "axes.labelcolor": INK, "text.color": INK,
     "xtick.color": INK, "ytick.color": INK, "xtick.major.size": 2.8, "ytick.major.size": 2.8,
@@ -324,7 +326,10 @@ def summarise(table, earlier=None):
 
 
 def open_suite(score):
-    """This release on the 17 open single-cell sets, kept in the scorecard under a key that names the release."""
+    """This release on the 17 open single-cell sets, kept in the scorecard under a key that names the release.
+
+    Its rare_5sets are the five of them that have cell types under 1% of the cells.
+    """
     return score["open17_v" + score["version"].replace(".", "")]
 
 
@@ -333,8 +338,10 @@ def agree(score, base, table):
     value, mine = {m["name"]: m["head"] for m in table["metrics"]}, {}
     if "v" + score["version"] not in (table.get("tag"), table.get("version")):
         raise SystemExit("The metrics file and final_scorecard.json are from different versions")
-    mine.update({f"open17.{k}.rare_f1": v for k, v in open_suite(score)["rare_5"].items()})
-    for q in ("ari", "rare_f1"):
+    rare = open_suite(score)["rare_5sets"]
+    mine.update({f"open17.{k}.rare_f1": v for k, v in rare.items()})
+    mine["open17.mean_rare_f1"] = float(np.mean(list(rare.values())))
+    for q in ("ari", "nmi", "rare_f1"):
         got = [results(score, base, key)[1]["fissure_gpu"].get(q) for key, _, _ in LABELLED]
         mine[f"readme9.mean_{q}"] = float(np.mean([v for v in got if v is not None]))
     for key, _, _ in LABELLED:
@@ -342,6 +349,8 @@ def agree(score, base, table):
         mine.update({f"readme.real.{key}.{q}": r[q] for q in ("ari", "nmi", "rare_f1") if q in r})
     for key, _ in STRUCTURELESS:
         mine[f"readme.null.{key}.k"] = structureless(score, key)
+    mine["scale.null_1m_x_32_K"] = structureless(score, "null_1M_32d")
+    mine["scale.atlas_1m_20cls_rare_ari"] = score["megascale"]["atlas_1M_20cls_rare"]["ari"]
     mine["readme.res.rare_extreme_50k.rare_f1"] = score["dev_fissure_gpu"]["rare_extreme_50k"]["rare_f1"]
     for key, r in score["hierarchy_consistency"].items():
         mine.update({f"readme.hier.{key}.{lv}_ari": r[lv + "_ari"] for lv in ("super", "mid", "leaf")})
@@ -513,7 +522,7 @@ def plate1(S, B, T, path):
     vals = [(lab, n, [total([m.format(n=n) for m in ms], v) for v in range(3)] if n else None) for lab, n, ms in FALSE_SPLITS]
     first = next(v for lab, _, v in vals if lab == "Several categorical columns")
     P.title(4.02, 0.2, "B", claim(first[1] >= 3 * first[2] and all(v[2] <= v[1] for _, _, v in vals if v),
-                                  "Three times fewer false splits on categorical tables"),
+                                  f"v{T['version'][:-2]} cut false splits on categorical tables threefold"),
             "Runs that split data with nothing to find (lower is better)")
     bx, bw = 5.48, 0.8
     ax = P.ax(bx, 0.72, bw, 2.15)
@@ -548,7 +557,7 @@ def plate1(S, B, T, path):
     ax.set_xlabel("False splits (% of runs)", labelpad=2)
     P.text(4.08, 3.29, f"Pale bar: 95% interval for v{T['version']}.  \u2013: not run on these inputs", color=SOFT)
     if T["version"] != S["version"]:
-        P.text(4.08, 3.415, f"Full set last run on v{T['version']}", color=SOFT)
+        P.text(4.08, 3.415, f"Full set last run on v{T['version']}; all other panels show v{S['version']}", color=SOFT)
 
     # C: one big population beside five rare ones
     key = "rare_extreme_50k"
@@ -578,7 +587,7 @@ def plate1(S, B, T, path):
     ax.set_xlabel("Big group kept in one cluster"); ax.set_ylabel("Rare-group F1 (1 = perfect)", labelpad=2)
 
     # D: rare groups in simulated and real data
-    X, M, rare = S["external_validation"]["trachea_gse103354"], S["megascale"], open_suite(S)["rare_5"]
+    X, M, rare = S["external_validation"]["trachea_gse103354"], S["megascale"], open_suite(S)["rare_5sets"]
     rows = [("Simulated", None),
             ("0.05% of 1M points", M["atlas_1M_20cls_rare"]["rare_f1"]),
             ("0.05% of 10M points", M["atlas_10M_20cls_rare"]["rare_f1"]),
@@ -686,7 +695,7 @@ def plate1(S, B, T, path):
         claim(means["fissure_gpu"] > means["leiden_res_1.0"], f"{met}: the FISSURE mean label sits right of the Leiden one")
     noise = sorted(m["hdbscan_15"]["noise_frac"] for _, m in data)
     P.fig.legend(handles=[
-        Line2D([], [], marker="o", ls="", ms=6, mfc=NAVY, mec="white", label="FISSURE (no settings)"),
+        Line2D([], [], marker="o", ls="", ms=6, mfc=NAVY, mec="white", label=f"FISSURE v{S['version'][:-2]} (no settings)"),
         Line2D([], [], marker="o", ls="", ms=5, mfc=GOLD, mec="white", label="Leiden, default resolution 1"),
         Line2D([], [], color=GOLD, lw=3, alpha=0.32, label="Leiden, resolution 0.2 to 5"),
         Line2D([], [], marker="o", ls="", ms=3.6, mfc=GREY, mec=GREY, label="Louvain"),
@@ -929,6 +938,8 @@ def main():
     for name in sorted(os.listdir(a.fonts)) if a.fonts else ():
         if name.endswith(".ttf"):
             mpl.font_manager.fontManager.addfont(os.path.join(a.fonts, name))
+    if not set(FACES) & set(mpl.font_manager.fontManager.get_font_names()):
+        raise SystemExit("Labels are placed for Liberation Sans, Arial or Helvetica and none is installed; pass --fonts FOLDER")
     data = load(a.release_table, a.sync, a.metrics)
     os.makedirs(a.out, exist_ok=True)
     plates = [plate1(*data, os.path.join(a.out, "fig1_benchmark_overview.png"))]

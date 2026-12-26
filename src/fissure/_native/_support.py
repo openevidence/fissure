@@ -38,6 +38,9 @@ class Rows:
     def __init__(self, raw, index=None, device=False, *, pages=True):
         if np.issubdtype(raw.dtype, np.complexfloating):
             raise ValueError("Expected a real-valued matrix.")
+        n_rows = raw.shape[0] if index is None else len(index)
+        if n_rows >= _native.OWN:
+            raise ValueError(f"FISSURE supports at most {_native.OWN - 1:,} rows (got {n_rows:,}).")
         self.source = source = _native.Source(raw, index, device=device)
         self.shape = n, d = source.n, source.d
         self.store = _native.RowStore(source) if pages and index is None and _native.RowStore.mapped(raw) else None
@@ -78,7 +81,6 @@ class Rows:
         self.measure = _native.Measure(source, self.order)
         self.dimension = d
         self._held = {}
-        self._charts = {}
         self.projection = None
 
     def _row_kernel(self, name, *args):
@@ -188,26 +190,6 @@ class Rows:
             self._held.pop(id(left), None)
             self._held.pop(id(right), None)
 
-    def chart(self, block, axes, upright, lifted_upright=None):
-        """Cached r x r projected scatter V_0 A_b V_0^T, computed once per block."""
-        if block.chart is not None:
-            return block.chart
-        r = len(axes)
-        out = np.empty((r, r))
-        if r:
-            self._call("fissure_block_chart", self.ready(block), axes, upright.handle,
-                       None if lifted_upright is None else lifted_upright.handle, r, out)
-        # Bound total cached chart memory by _HELD, evicting smallest-count blocks first.
-        if 8 * r * r * (len(self._charts) + 1) <= _HELD:
-            block.chart = out
-            self._charts[id(block)] = block
-        return out
-
-    def drop_chart(self, *blocks):
-        for block in blocks:
-            block.chart = None
-            self._charts.pop(id(block), None)
-
     def ready(self, *blocks):
         """The same blocks for a product; from half as many rows as dimensions on, matrices are cheaper."""
         for block in blocks:
@@ -233,41 +215,17 @@ class Rows:
             self._call("fissure_line", byref(a), byref(b), axis, room, out)
         return (int(out[0]), *out[1:4].tolist()), out[4:].tolist()
 
-    def whitened(self, owner, labels, mean, metric):
-        """Sums of the squared radius in a metric, and of its square, over every block."""
-        second, fourth = np.empty(len(mean)), np.empty(len(mean))
-        cached = self.projection.handle if self.projection is not None else None
-        self._call("fissure_projected_moments", self.order, owner, labels, len(mean), mean, metric.handle,
-                   second, fourth, cached)
-        return second, fourth
-
-    def pooled(self, blocks, mean=None):
-        """Sum of the scatter matrices of some blocks, about their own means or a common one."""
+    def pooled(self, blocks):
+        """Sum of the scatter matrices of some blocks, each about its own mean."""
         out = np.empty((self.dimension, self.dimension))
-        self._call("fissure_pooled", self._blocks(blocks), len(blocks), mean, out)
+        self._call("fissure_pooled", self._blocks(blocks), len(blocks), out)
         return out
-
-    def concentration(self, blocks, metric, second, fourth, need_var=False):
-        """Log radial excess of every block over a Gaussian one and, on request, its variance."""
-        ratio = np.empty(len(blocks))
-        variance = np.empty(len(blocks)) if need_var else None
-        self._call("fissure_concentration", self._blocks(blocks), len(blocks), metric.handle, second, fourth, ratio, variance)
-        return (ratio, variance) if need_var else ratio
-
-    def union_concentration(self, block, parts, metric, second, fourth):
-        """The log radial excess of a union of blocks, from their scatter matrices."""
-        ratio, table = np.empty(1), self._blocks([block])
-        if block.count >= self.dimension:
-            scatter = self.pooled(parts, block.mean)
-            table[0].dense = scatter.ctypes.data
-        self._call("fissure_concentration", table, 1, metric.handle, second, fourth, ratio, None)
-        return float(ratio[0])
 
 
 class Block:
     """Rows of the measure about their mean, with their third radial moment."""
 
-    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "longest", "chart")
+    __slots__ = ("source", "rows", "count", "mean", "trace", "radial", "members", "square", "longest")
 
     def __init__(self, source, rows, mean, trace, radial, members):
         self.source, self.rows, self.count, self.mean = source, rows, len(rows), mean
@@ -278,7 +236,6 @@ class Block:
         self.members = members
         self.square = None  # squared norm of the scatter matrix, measured when first needed
         self.longest = None
-        self.chart = None
 
     def forms(self, vectors):
         """Quadratic form of the scatter matrix for every vector."""

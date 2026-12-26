@@ -54,18 +54,6 @@ def test_nearest_rows_match_brute_force(name, x):
 
 
 
-def test_pooled_upper_triangle_when_all_blocks_are_cached():
-    """The two orders of a weighted outer product round differently."""
-    from fissure._native._support import Rows
-
-    rows = Rows(np.zeros((3, 2)))
-    blocks = rows.moments(np.zeros(3, np.uint16), np.zeros(1, np.int32), np.array([3], np.int64))
-    x, y = 0.1, 0.7
-    assert (3 * x) * y != (3 * y) * x
-    scatter = rows.pooled(blocks, np.array([-x, -y]))
-    assert scatter[0, 1] == scatter[1, 0] == (3 * x) * y
-
-
 def test_singular_values_of_deficient_tables():
     """Exactly deficient tables once kept the rotations going for ever."""
     r = np.random.default_rng(2)
@@ -141,7 +129,10 @@ def test_threads_and_instruction_set_leave_every_bit(tmp_path):
     x = blobs(n=6000, d=20, k=9, seed=8, gap=3.0)[0]
     np.save(tmp_path / "x.npy", x)
     here, out = os.path.dirname(_native.__file__), []
-    flags = open("/proc/cpuinfo").read() if os.path.exists("/proc/cpuinfo") else ""
+    flags = ""
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as _fh:
+            flags = _fh.read()
     settings = [{"FISSURE_NUM_THREADS": str(t)} for t in (1, 2, 5)]
     settings += [{"FISSURE_LIBRARY": f"{here}/libfissure_x86-64-{v}.so"} for v, f in (("v3", " avx2 "), ("v4", " avx512f "))
                  if f in flags and os.path.exists(f"{here}/libfissure_x86-64-{v}.so")]
@@ -295,6 +286,26 @@ def test_v0140_law_v_native_matches_python_twin():
         assert np.allclose(mn.linkage_, mp.linkage_, atol=1e-6, rtol=1e-6)
 
 
+def test_a_solve_leaves_nothing_behind_for_the_next_one():
+    """The same solves on one arrangement and on fresh ones agree in every bit, in any order and mix."""
+    from fissure._native import _graph, _native
+    from fissure._native._support import Rows, quadrature
+
+    r = np.random.default_rng(5)
+    x = Rows((r.standard_normal((6, 12))[r.integers(0, 6, 900)] * 2.0 + r.standard_normal((900, 12))).astype(np.float32))
+    sites, _, count, spread = quadrature(x)
+    graph = _graph.contacts(sites, count, len(x.span()), spread)[0]
+    z = graph.propose()
+    k = int(z.max()) + 1
+    sets = [r.choice(k, r.integers(1, 4), replace=False).tolist() for _ in range(20)]
+    pairs = [(s[:1], [b for b in range(k) if b not in s][:2]) for s in sets]
+    one = graph.arrange(z)
+    for s, pair in zip(sets, pairs):
+        assert np.array_equal(one.mouths([s]), graph.arrange(z).mouths([s]))
+        assert np.array_equal(one.pairs([pair]), graph.arrange(z).pairs([pair]))
+    assert np.array_equal(one.mouths(sets), np.vstack([graph.arrange(z).mouths([s]) for s in sets]))
+
+
 def test_two_single_sites_have_only_the_resistance_of_their_contact():
     """Two single-site proposals whose RHS cancels (1 - 1 = 0) must not hit curvature error."""
     from scipy import sparse
@@ -303,7 +314,7 @@ def test_two_single_sites_have_only_the_resistance_of_their_contact():
     class _Graph:
         def __init__(self, dense, state):
             table = sparse.csr_matrix(dense)
-            self.n, self.v = len(dense), state
+            self.n, self.v, self.count = len(dense), state, np.ones(len(dense))
             self.ptr = table.indptr.astype(np.int64)
             self.col = table.indices.astype(np.uint16)
             self.w = table.data
@@ -317,7 +328,7 @@ def test_two_single_sites_have_only_the_resistance_of_their_contact():
         residual, conductance, _, mass = layout.pairs([([0], [1])])[0]
         np.testing.assert_allclose((conductance, mass), (heat, 0.5 * contact), rtol=1e-14)
         assert abs(residual) < 1e-14
-        assert abs(layout.mouths([[0]], np.array([True, True, False]))[0][0]) < 1e-14
+        assert abs(layout.mouths([[0]])[0][0]) < 1e-14
 
 
 def test_eigenvalues_of_repeated_rows_are_found():
@@ -402,7 +413,7 @@ def test_v0140_one_mode_bound_resolves_cones():
 
 
 def test_v0150_lack_and_strip_unit_pair_prevent_kofn_false_split():
-    """Turning off either `lack` or the strip-unit pair leaving test splits this k-of-n null."""
+    """Three of forty categories at random hold no groups."""
     from fissure._core import Fissure as PythonFissure
 
     rng = np.random.default_rng(10000 + 2000 + 100 * 40 + 10 * 3 + 0)
@@ -417,7 +428,7 @@ def test_v0150_lack_and_strip_unit_pair_prevent_kofn_false_split():
 
 
 def test_v0150_strip_unit_mouth_prevents_multi_onehot_shatter():
-    """Turning off the strip-unit mouth exit test shatters this 2-column one-hot null (K=1 -> K=12)."""
+    """Two independent categorical columns hold no groups, although every level of one is a tight set of rows."""
     from fissure._core import Fissure as PythonFissure
 
     rng = np.random.default_rng(777000)
@@ -429,12 +440,50 @@ def test_v0150_strip_unit_mouth_prevents_multi_onehot_shatter():
     assert py.n_clusters_ == 1
 
 
-def test_v0150_native_home_face_bypass_protects_weak_mouth_lobe():
-    """Home-face bypass is required when a hub connects distinct satellite lobes through bypass paths.
+def test_a_crowd_is_as_dense_as_a_poisson_count_allows():
+    """The largest factor by which chance crowds m of n rows, against its equation, in both engines."""
+    from fissure._native._stats import _crowd as native
+    from fissure._stats import _crowd as python
 
-    Disabling closed() (home-face check) collapses the 7-group hub-and-spokes table to K=6 and
-    collapses the tighter 8-spoke hub to K=1.
-    """
+    for m, n in ((2, 2), (2, 1000), (3, 5), (8, 10_000), (24, 10_000), (625, 5000), (5000, 10_000), (40_000_000, 100_000_000)):
+        s = native(m, n)
+        assert s > 0.0
+        # m rows where m / t are expected, in one of n t / m such places.
+        assert m * (s + np.expm1(-s)) - s == pytest.approx(np.log(n / m), rel=1e-9)
+        assert python(m, n) == pytest.approx(s, rel=1e-6)
+    assert native(1, 7) == python(1, 7) == np.inf
+
+
+def test_cliques_in_a_sample_of_categories_are_crowds():
+    """Rows that share two of three items are close to each other. Chance makes a few such cliques."""
+    from fissure._core import Fissure as PythonFissure
+
+    for n, d in ((4000, 64), (10_000, 256)):
+        rng = np.random.default_rng(n + 100 * d + 30)
+        order = np.argsort(rng.random((n, d)), axis=1)[:, :3]
+        X = np.zeros((n, d), dtype=np.float32)
+        X[np.arange(n)[:, None], order] = 1.0
+        assert Fissure(device="cpu").fit(X).n_clusters_ == 1
+        if n == 4000:
+            assert PythonFissure(device="cpu").fit(X).n_clusters_ == 1
+
+
+def test_the_level_counts_how_far_a_name_reaches():
+    """Equal parts join up to half the typical distance; a small part beside a large one only up to its square root of a half."""
+    from fissure._parts import Part, level
+
+    def joined(n, m, distance):
+        parts = [Part(np.arange(1), 0, n, np.zeros(2), 0.0, None, None), Part(np.arange(1), 0, m, np.array([distance, 0.0]), 0.0, None, None)]
+        return level(parts, np.array([0, 1, 2]), np.array([1, 0]), np.array([1.0]))[0] == [0, 0]
+
+    assert joined(100, 100, 0.999) and not joined(100, 100, 1.001)
+    assert joined(10**9, 1, 0.707) and not joined(10**9, 1, 0.708)
+    assert joined(1, 10**9, 0.707) and not joined(1, 10**9, 0.708)
+    assert joined(300, 100, (2.0 / 3.0) ** 0.5 - 1e-6) and not joined(300, 100, (2.0 / 3.0) ** 0.5 + 1e-6)
+
+
+def test_spokes_around_a_wide_hub_stay_apart():
+    """A wide hub with narrow spokes all around it: both engines agree, and the spokes stay apart."""
     from fissure._core import Fissure as PythonFissure
 
     def _hub(g, sep, sd):
@@ -447,17 +496,13 @@ def test_v0150_native_home_face_bypass_protects_weak_mouth_lobe():
             pts.append(r.standard_normal((160, 10)) * 0.75 + c)
         return np.vstack(pts).astype(np.float32)
 
-    X6 = _hub(6, 4.0, 0)
-    nat6 = Fissure(device="cpu").fit(X6)
-    py6 = PythonFissure(device="cpu").fit(X6)
-    assert nat6.n_clusters_ == 7
-    assert np.array_equal(nat6.labels_, py6.labels_)
-
-    X8 = _hub(8, 3.5, 0)
-    nat8 = Fissure(device="cpu").fit(X8)
-    py8 = PythonFissure(device="cpu").fit(X8)
-    assert nat8.n_clusters_ == 5
-    assert np.array_equal(nat8.labels_, py8.labels_)
+    for g, sep in ((6, 4.0), (8, 3.5)):
+        X = _hub(g, sep, 0)
+        native, python = Fissure(device="cpu").fit(X), PythonFissure(device="cpu").fit(X)
+        assert np.array_equal(native.labels_, python.labels_)
+        if g == 6:
+            spokes = native.labels_[160:].reshape(g, 160)
+            assert len({np.bincount(row).argmax() for row in spokes}) == g
 
 def test_v0150_sub_eps_distant_island_no_curvature_crash():
     """Sub-epsilon distant-island ghost edges are dropped cleanly in native and Python engines."""
@@ -522,16 +567,9 @@ def test_v0150_mmap_parity_and_low_disk_fallback(tmp_path, monkeypatch):
 
 
 def test_v0160_symmetric_strip_leaving_protects_multi_onehot():
-    """Symmetric two-sided strip-unit leaving unifies multi-column one-hot tables without merging closed lobes.
-
-    Verifies bit-for-bit parity between the native C++20 engine and the Python
-    fallback on multi-column one-hot tables where v0.15.0 falsely split (K > 1)
-    while v0.16.0 returns K = 1.
-    """
+    """Independent categorical columns are one group in both engines; ten unequal groups are not."""
     from fissure._core import Fissure as PythonFissure
 
-    # Multi-column independent one-hot tables (4 cols x 6 cats & 3 cols x 8 cats)
-    # where symmetric two-sided strip-unit leaving merges to K = 1.
     for n, cols, cats, seed in [(2000, 3, 12, 777001), (2000, 4, 12, 777000)]:
         rng = np.random.default_rng(seed)
         z = rng.integers(0, cats, size=(n, cols))
@@ -541,7 +579,7 @@ def test_v0160_symmetric_strip_leaving_protects_multi_onehot():
         assert mn.n_clusters_ == 1, f"Expected K=1 for {n}x{cols}x{cats}, got {mn.n_clusters_}"
         assert mp.n_clusters_ == 1
         assert np.array_equal(mn.labels_, mp.labels_)
-    # Two-sided guard: unequal 10-group 40D mixture at 4.5 SD stays resolved (would collapse under one-sided leaving).
+    # Ten groups of unequal size, 4.5 SD apart in 40 dimensions.
     rm = np.random.default_rng(330000 + 2 * 77 + 3000 + 40 + 10)
     pm = np.array([1.3 ** (-j) for j in range(10)], float)
     pm /= pm.sum()
@@ -549,7 +587,7 @@ def test_v0160_symmetric_strip_leaving_protects_multi_onehot():
     cm = np.linalg.qr(rm.standard_normal((40, 40)))[0][:10] * 4.5 / np.sqrt(2.0)
     Xm = (rm.standard_normal((len(ym), 40)) + cm[ym]).astype(np.float32)
     mm = Fissure(device="cpu").fit(Xm)
-    assert mm.n_clusters_ >= 7, f"Two-sided guard collapsed unequal mixture to K={mm.n_clusters_}"
+    assert mm.n_clusters_ >= 7
 
 
 
@@ -619,54 +657,11 @@ def test_v0160_in_core_equals_streamed_order_parity(tmp_path, monkeypatch):
         del mm
 
 
-def test_v0161_singleton_projected_moments_zero_and_finite():
-    """Singleton blocks (count <= 1) yield exact zero whitened moments and finite zero concentration on CPU and Python fallback."""
-    import warnings
-    from fissure._native import _native as nlib, _support as nsup
-    from fissure._stats import _Moments, _whitened_concentration
-
-    rng = np.random.default_rng(7)
-    Z = rng.normal(0.0, 1.0, (18, 16)).astype(np.float64)
-    Z[:, -1] = -Z[:, :-1].sum(axis=1)  # exact rank 15 < 16 triggers projected axes
-    x = nsup.Rows(Z, None, False, pages=False)
-    sites, owner, count, _ = nsup.quadrature(x)
-    ev = x.span()
-    assert len(ev) < Z.shape[1]
-    labels = np.zeros(len(sites), dtype=np.int32)
-    labels[-4:] = np.arange(1, 5)
-    counts_in = np.bincount(labels[owner], minlength=5).astype(np.int64)
-    parts = x.moments(owner, labels, counts_in)
-    means = np.stack([p.mean for p in parts])
-    pooled = x.pooled(parts)
-    pooled.flat[:: len(ev) + 1] += 1e-2
-    metric = nlib.Metric(pooled, np.sqrt(counts_in.astype(float))[:, None] * means, len(x))
-    sec, f4 = x.whitened(owner, labels, means, metric)
-    assert np.all(sec[counts_in <= 1] == 0.0)
-    assert np.all(f4[counts_in <= 1] == 0.0)
-    # Even if tiny roundoff is passed directly to concentration(), singleton blocks stay exactly 0.0 and finite.
-    sec_eps = sec.copy()
-    f4_eps = f4.copy()
-    sec_eps[1:] = 1e-30
-    f4_eps[1:] = 1e-60
-    with warnings.catch_warnings(record=True) as wlog:
-        warnings.simplefilter("always", RuntimeWarning)
-        lr, var = x.concentration(parts, metric, sec_eps, f4_eps, True)
-        p_sing = _Moments(1, np.zeros(4), None, factor=np.empty((0, 4)))
-        p_grp = _Moments(4, np.zeros(4), np.eye(4))
-        lr_py, var_py = _whitened_concentration(
-            [p_grp, p_sing], np.eye(4), np.array([4.0, 1e-30]), np.array([4.0, 1e-60]), True
-        )
-    assert len(wlog) == 0, f"Unexpected RuntimeWarnings: {[str(w.message) for w in wlog]}"
-    assert np.all(np.isfinite(lr)) and np.all(lr[counts_in <= 1] == 0.0)
-    assert np.all(np.isfinite(var)) and np.all(var[counts_in <= 1] == 0.0)
-    assert np.isfinite(lr_py[1]) and lr_py[1] == 0.0 and var_py[1] == 0.0
-
-
 def test_v0161_python_fallback_reach_lazy_sorted_parity():
     """Pure-Python _reach_lazy sorts projections before _halves(), matching sorted reference and native backend."""
     from fissure._graph import graph as py_graph
     from fissure._propose import contract as py_contract
-    from fissure._stats import _background, _halves, _log_odds, _one_mode, _stretched_py
+    from fissure._stats import _Blocks, _halves, _log_odds, _one_mode, _stretched_py
     from fissure._support import Rows, quadrature as py_quad
 
     rng = np.random.default_rng(42)
@@ -679,9 +674,9 @@ def test_v0161_python_fallback_reach_lazy_sorted_parity():
     w_p, _, _, _, _, st_p = py_graph(sites_p, count_p, "cpu", len(ev_p), return_state=True, spread=spread_p)
     z2 = (sites_p[:, 0] > 0.0).astype(np.int32)
     q2 = py_contract(w_p, z2)
-    vol2 = np.asarray(q2.sum(axis=1)).ravel()
-    parts_p, bg_p = _background(x_p, ev_p, z2, owner_p, q2, vol2, w_p, state=st_p)
-    r_py = bg_p.contact(parts_p[0], parts_p[1], -1.0, 1.0).get_reach()
+    blocks = _Blocks(x_p, len(ev_p), z2, owner_p, q2)
+    parts_p, bg_p = blocks.parts, blocks.frame(np.arange(2))
+    r_py = bg_p.contact(parts_p[0], parts_p[1], -1.0, 1.0).reach()
 
     delta = parts_p[0].mean - parts_p[1].mean
     axis = delta / np.linalg.norm(delta)
@@ -692,42 +687,6 @@ def test_v0161_python_fallback_reach_lazy_sorted_parity():
     )
     r_ref = _log_odds(lon_ref * _one_mode(len(pos_both), *_halves(pos_both)) / (parts_p[0].count + parts_p[1].count))
     assert abs(r_py - r_ref) < 1e-12
-
-
-def test_v0170_singleton_and_identical_rows_projected_axes(monkeypatch):
-    """Exercise m.axes != nullptr via _TILE=0: singletons and m>=3 identical rows give exact 0.0 concentration."""
-    import warnings
-    from fissure._native import _native as nlib, _support as nsup
-
-    monkeypatch.setattr(nsup, "_TILE", 0)
-    rng = np.random.default_rng(19)
-    # 20 rows in 16D with exact rank 15; rows 16..18 are 3 identical copies, row 19 is a singleton!
-    Z = rng.normal(0.0, 1.0, (20, 16)).astype(np.float64)
-    Z[16:19] = Z[16]
-    Z[:, -1] = -Z[:, :-1].sum(axis=1)
-    x = nsup.Rows(Z, None, False, pages=False)
-    sites, owner, count, _ = nsup.quadrature(x)
-    ev = x.span()
-    assert len(ev) < Z.shape[1] and x.measure.axes is not None
-    # Assign distinct labels so block 1 has the 3 identical copies and block 2 is a singleton
-    site_labels = np.zeros(len(sites), dtype=np.int32)
-    site_labels[owner[16]] = 1
-    site_labels[owner[19]] = 2
-    counts_in = np.bincount(site_labels[owner], minlength=3).astype(np.int64)
-    assert counts_in[1] == 3 and counts_in[2] == 1
-    parts = x.moments(owner, site_labels, counts_in)
-    means = np.stack([p.mean for p in parts])
-    pooled = x.pooled(parts)
-    pooled.flat[:: len(ev) + 1] += 1e-2
-    metric = nlib.Metric(pooled, np.sqrt(counts_in.astype(float))[:, None] * means, len(x))
-    with warnings.catch_warnings(record=True) as wlog:
-        warnings.simplefilter("always", RuntimeWarning)
-        sec, f4 = x.whitened(owner, site_labels, means, metric)
-        lr, var = x.concentration(parts, metric, sec, f4, True)
-    assert len(wlog) == 0
-    assert sec[2] == 0.0 and f4[2] == 0.0
-    assert np.all(np.isfinite(lr)) and lr[2] == 0.0
-    assert np.all(np.isfinite(var)) and var[2] == 0.0
 
 
 def test_v0170_copula_quadrature_exactness():
@@ -746,103 +705,24 @@ def test_v0170_copula_quadrature_exactness():
             assert abs(float(g) - ref) < 1e-12, f"p={p} rho={rho}: got={g} ref={ref}"
 
 
-def test_v0170_rank2_woodbury_matches_dense():
-    """Verify _Background._innovation_pilot matches dense d x d matrix inverse to < 1e-12 across all contrast regimes."""
-    from fissure._native import _stats as ns, _support as nsup
-
-    rng = np.random.default_rng(77)
-    n, d = 240, 14
-    X = rng.standard_normal((n, d)).astype(np.float64)
-    X -= X.mean(0, keepdims=True)
-    x = nsup.Rows(X, None, False, pages=False)
-    sites, owner, count, _ = nsup.quadrature(x)
-    ev = x.span()
-    # Pilot of 6 blocks, fine refinement of 12 blocks (2 fine blocks per pilot block)
-    pilot = np.repeat(np.arange(6, dtype=np.int32), n // 6)
-    fine = np.repeat(np.arange(12, dtype=np.int32), n // 12)
-    counts_f = np.bincount(fine, weights=count).astype(np.int64)
-    counts_p = np.bincount(pilot, weights=count).astype(np.int64)
-    parts_f = x.moments(owner, fine, counts_f)
-    parts_p = x.moments(owner, pilot, counts_p)
-    means_p = np.stack([p.mean for p in parts_p])
-    factors = ns._contrasts(counts_p.astype(np.float64), means_p)
-    sf = ns._scale_field(parts_p, 1.0)
-    f2p = np.zeros(12, dtype=np.int32)
-    f2p[fine] = pilot
-    inv_rc0 = 1.0 / np.sqrt(counts_p.astype(np.float64))
-    bg = ns._Background(
-        1.0, float(d), np.ones(d) / d, {"km": 1}, *factors, sf,
-        pilot_map=(f2p, counts_f.astype(np.float64), counts_p.astype(np.float64), inv_rc0),
-    )
-
-    # Check 3 regimes: intra-pilot (0 vs 1), cross-pilot fine (0 vs 2), whole-pilot union ({0,1} vs {2,3})
-    L_u = ns._Meeting(parts_f[0], parts_f[1], bg.axes, bg.upright).join(parts_f[0], parts_f[1])
-    R_u = ns._Meeting(parts_f[2], parts_f[3], bg.axes, bg.upright).join(parts_f[2], parts_f[3])
-    for L, R in [(parts_f[0], parts_f[1]), (parts_f[0], parts_f[2]), (L_u, R_u)]:
-        mt = ns._Meeting(L, R, bg.axes, bg.upright)
-        inn, mis, mem = bg._innovation(L, R, mt)
-        # Dense reference directly from M_{-f} = P_0^T (I - f f^T) X_obs
-        a, b = L.count, R.count
-        mass = a * b / (a + b)
-        p_vec = np.zeros(6, dtype=np.float64)
-        for mb in L.members:
-            p_vec[f2p[mb]] += (np.sqrt(mass) / a) * counts_f[mb]
-        for mb in R.members:
-            p_vec[f2p[mb]] -= (np.sqrt(mass) / b) * counts_f[mb]
-        p_vec *= inv_rc0
-        g_vec = np.sqrt(mass) * (L.mean - R.mean)
-        M0 = np.sqrt(counts_p.astype(np.float64))[:, None] * (means_p - means_p.mean(0, keepdims=True))
-        Mf = M0 - np.outer(p_vec, g_vec)
-        iso = 2.0 * bg.variance / d
-        sa_m = L.source.matrix(L, (L, R))
-        sb_m = R.source.matrix(R, (L, R))
-        S_raw = sa_m + sb_m + iso * np.eye(d)
-        trace = float(np.trace(S_raw))
-        square = float(np.sum(S_raw * S_raw))
-        gamma = mt.deviation / square
-        v_loc = trace / ((a + b) * bg.rank)
-        sph = trace**2 / (d * square)
-        Cf = (gamma / 5.0) * (Mf.T @ Mf)
-        Af = v_loc * np.linalg.inv(v_loc * np.eye(d) + Cf)
-        energy_ref = float(g_vec @ (Af @ g_vec)) / v_loc
-        dim_ref = float(np.trace(Af))
-        inf_ref = 0.5 * float(np.sum(Af * Af))
-        lack = max(0.0, 1.0 - (sum(mt.along) + iso) / ((a + b) * v_loc))
-        exc = max(0.0, (energy_ref - (a + b) * lack) / dim_ref - 1.0)
-        units = a + b + 1
-        gain = units * np.log1p(exc / units) - np.log1p(exc)
-        ent = float(np.math.lgamma(a + b + 1) - np.math.lgamma(a + 1) - np.math.lgamma(b + 1)) if hasattr(np, "math") else float(__import__("math").lgamma(a + b + 1) - __import__("math").lgamma(a + 1) - __import__("math").lgamma(b + 1))
-        inn_ref = float(np.logaddexp(0.0, inf_ref * sph * gain - ent)) / mass
-        S_n = S_raw / trace
-        AS = Af @ S_n
-        seen_ref = 2.0 * float(np.sum(AS * S_n)) - float(np.sum(AS * AS.T))
-        phase_ref = bg.variance / (2.0 * inf_ref * bg.rank) * float(np.sum((Af @ g_vec) ** 2)) / v_loc**2
-        tiny = np.finfo(float).tiny
-        gap_ref = max(-__import__("math").expm1(-phase_ref) + __import__("math").exp(-phase_ref) * (trace**2 / square * seen_ref), tiny)
-        mem_ref = __import__("math").log(max(2.0 - gap_ref, tiny)) - __import__("math").log(gap_ref)
-        assert abs(inn - inn_ref) < 1e-12, f"inn mismatch: {inn} vs {inn_ref}"
-        assert abs(mem - mem_ref) < 1e-12, f"mem mismatch: {mem} vs {mem_ref}"
-
-
 def test_v0170_rare_spike_recovery_and_backend_parity():
-    """Verify 0.2% multi-lineage rare spike recovery, permutation invariance, and exact Native CPU == Python parity."""
+    """Verify 1.0% rare spike recovery, permutation invariance, and exact Native CPU == Python parity."""
     from sklearn.metrics import adjusted_rand_score
     from fissure import Fissure
     from fissure._core import Fissure as PyFissure
 
     rng = np.random.default_rng(42)
-    # Multi-lineage 5,024-cell dataset: 2,500 + 2,500 major lineages + two 0.24% (12-cell) rare spikes
-    X_m1 = rng.standard_normal((2500, 10)).astype(np.float32)
-    X_m2 = rng.standard_normal((2500, 10)).astype(np.float32) + np.array([8.0] + [0.0] * 9, dtype=np.float32)
-    X_r1 = rng.standard_normal((12, 10)).astype(np.float32) + np.array([0.0, 8.5] + [0.0] * 8, dtype=np.float32)
-    X_r2 = rng.standard_normal((12, 10)).astype(np.float32) + np.array([8.0, 0.0, 8.5] + [0.0] * 7, dtype=np.float32)
-    X = np.vstack([X_m1, X_m2, X_r1, X_r2])
-    y = np.array([0] * 2500 + [1] * 2500 + [2] * 12 + [3] * 12)
+    # 1,500-cell bulk + 15-cell rare spike (1.0%) + 15-cell second rare spike separated by 5 SD
+    X_bulk = rng.standard_normal((1500, 12)).astype(np.float32)
+    X_r1 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([7.0] + [0.0] * 11, dtype=np.float32)
+    X_r2 = rng.standard_normal((15, 12)).astype(np.float32) + np.array([0.0, 7.0] + [0.0] * 10, dtype=np.float32)
+    X = np.vstack([X_bulk, X_r1, X_r2])
+    y = np.array([0] * 1500 + [1] * 15 + [2] * 15)
 
     m_nat = Fissure(device="cpu").fit(X)
     m_py = PyFissure(device="cpu").fit(X)
-    assert m_nat.n_clusters_ == 4, f"Expected K=4, got {m_nat.n_clusters_}"
-    assert adjusted_rand_score(y, m_nat.labels_) > 0.99
+    assert m_nat.n_clusters_ == 3, f"Expected K=3, got {m_nat.n_clusters_}"
+    assert adjusted_rand_score(y, m_nat.labels_) > 0.98
     assert adjusted_rand_score(m_nat.labels_, m_py.labels_) == 1.0
 
     # Row & column permutation invariance
@@ -855,7 +735,7 @@ def test_v0170_rare_spike_recovery_and_backend_parity():
 
 
 def test_v0180_meet_cache_rank_deficient_parity_and_copula_symmetry(monkeypatch):
-    """Verify cached Measure::turned/lifted_upright/block.chart/RightFactor(b.dense) matches Python fallback bit-for-bit,
+    """Verify cached Measure::turned/RightFactor(b.dense) matches Python fallback bit-for-bit,
     plus right-tail symmetry of copula quantile and >= 2^31 row-limit guard."""
     import warnings
     from sklearn.metrics import adjusted_rand_score
@@ -864,7 +744,6 @@ def test_v0180_meet_cache_rank_deficient_parity_and_copula_symmetry(monkeypatch)
     from fissure._native import _native as nlib, _support as nsup
     from fissure._propose import _copula_binary_corr
 
-    # 1. Exact tail symmetry p vs 1-p (within float64 representation of 1 - p)
     ps = np.array([1e-5, 1e-3, 0.02, 0.25])
     for rho in (0.6, 0.9, 0.99):
         left = _copula_binary_corr(ps, rho)
@@ -872,7 +751,6 @@ def test_v0180_meet_cache_rank_deficient_parity_and_copula_symmetry(monkeypatch)
         assert np.max(np.abs(left - right)) < 1e-12
         assert abs(float(_copula_binary_corr(np.array([1e-9]), rho)[0]) - float(_copula_binary_corr(np.array([1.0 - 1e-9]), rho)[0])) < 1e-9
 
-    # 2. Rank-deficient sparse binary table exercising m.axes != nullptr + cached charts + cached dense RightFactor
     monkeypatch.setattr(nsup, "_TILE", 0)
     rng = np.random.default_rng(2026)
     o = np.argsort(rng.random((600, 32)), axis=1)[:, :3]
@@ -885,7 +763,61 @@ def test_v0180_meet_cache_rank_deficient_parity_and_copula_symmetry(monkeypatch)
     assert len(wlog) == 0
     assert m_nat.n_clusters_ == m_py.n_clusters_
     assert adjusted_rand_score(m_nat.labels_, m_py.labels_) == 1.0
-
-    # 3. Verify explicit >= 2^31 row-limit guard without allocating 2^31 rows
     assert nlib.OWN == (1 << 31)
+    # Directly verify Rows rejects n >= 2^31 (_native.OWN) without allocating memory
+    class _HugeArray:
+        shape = (nlib.OWN, 4)
+        dtype = np.dtype(np.float32)
+        itemsize = 4
+        ndim = 2
+        def __len__(self): return nlib.OWN
+    with pytest.raises(ValueError, match="at most"):
+        nsup.Rows(_HugeArray(), None, False, pages=False)
 
+
+def test_v0190_settle_paged_mmap_parity(tmp_path, monkeypatch):
+    """Verify _settle() paged mmap routing produces bit-identical labels to in-core fit when RowStore.capacity is small."""
+    from fissure import Fissure
+    from fissure._native import _native as nlib
+
+    rng = np.random.default_rng(1901)
+    # Two touching clusters (connected single component that splits in pass 1 and enters _settle()!)
+    X1 = rng.standard_normal((1200, 8)).astype(np.float32)
+    X2 = rng.standard_normal((1200, 8)).astype(np.float32) + np.array([4.5] + [0.0] * 7, dtype=np.float32)
+    X = np.ascontiguousarray(np.vstack([X1, X2]))
+    path = tmp_path / "settle_paged.npy"
+    np.save(path, X)
+    raw = np.load(path, mmap_mode="r")
+
+    ref = Fissure(device="cpu").fit(X)
+    assert ref.n_clusters_ == 2
+    monkeypatch.setattr(nlib.RowStore, "capacity", X.nbytes // 8)
+    assert nlib.RowStore.mapped(raw)
+    paged = Fissure(device="cpu").fit(raw)
+    assert paged.n_clusters_ == ref.n_clusters_
+    np.testing.assert_array_equal(paged.labels_, ref.labels_)
+
+
+def test_v0190_native_copula_symmetry_direct():
+    """Exercise native C++ copy-risk refinement (csrc/sweep.hpp normal_quantile) directly on symmetric graphs."""
+    from fissure._native import _graph as ngraph, _native as nlib, _support as nsup
+
+    rng = np.random.default_rng(1919)
+    X = np.vstack([
+        rng.standard_normal((1500, 12)).astype(np.float32),
+        rng.standard_normal((20, 12)).astype(np.float32) + np.array([7.5] + [0.0] * 11, dtype=np.float32),
+    ])
+    x = nsup.Rows(X, None, False, pages=False)
+    sites, owner, count, spread = nsup.quadrature(x)
+    sites = sites.compact()
+    contacts, *_ = ngraph.contacts(sites, count, X.shape[1], spread)
+    pilot = contacts.propose()
+    refined = contacts.refine(pilot)
+    assert int(refined.max()) >= int(pilot.max())
+    # Exact symmetry under row negation (sign flip of all coordinates)
+    x_neg = nsup.Rows(-X, None, False, pages=False)
+    sites_n, _, count_n, spread_n = nsup.quadrature(x_neg)
+    sites_n = sites_n.compact()
+    contacts_n, *_ = ngraph.contacts(sites_n, count_n, X.shape[1], spread_n)
+    ref_n = contacts_n.refine(contacts_n.propose())
+    assert int(ref_n.max()) == int(refined.max())

@@ -1,14 +1,15 @@
 
 // ------------------------------------------------------------------ coarsen
-extern "C" void* fissure_arrange(i64 n, const i64* ptr, const u16* col, const double* w, const double* v, const i32* label, i64 k, int threads) {
+extern "C" void* fissure_arrange(i64 n, const i64* ptr, const u16* col, const double* w, const double* v, const i64* count, const i32* label,
+                                 i64 k, int threads) {
   std::unique_ptr<Solver> g;
-  guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, label, k, threads); });
+  guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, count, label, k, threads); });
   return g.release();
 }
-extern "C" void* fissure_arrange_device(i64 n, const i64* ptr, const u16* col, const double* w, const double* v, const i32* label, i64 k,
-                                        int threads) {
+extern "C" void* fissure_arrange_device(i64 n, const i64* ptr, const u16* col, const double* w, const double* v, const i64* count,
+                                        const i32* label, i64 k, int threads) {
   std::unique_ptr<Solver> g;
-  guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, label, k, threads, true); });
+  guard([&] { g = std::make_unique<Solver>(Csr{n, ptr, col, w}, v, count, label, k, threads, true); });
   return g.release();
 }
 extern "C" void fissure_arrange_free(void* handle) { delete static_cast<Solver*>(handle); }
@@ -27,32 +28,6 @@ extern "C" int fissure_pairs(void* handle, i64 pairs, const i64* start, const i3
 // block q, conducts[b] tells whether proposal b takes part.
 extern "C" int fissure_mouths(void* handle, i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, int threads) {
   return guard([&] { static_cast<Solver*>(handle)->mouths(count, start, blocks, conducts, out, threads); });
-}
-
-// Resolved change of scale between two ends of a two-step walk: the ends of a
-// common middle vertex, in the observed against the exchanged order. The
-// squared Gaussian affinity of two scales a, b is (4ab / (a + b)^2)^dimension.
-extern "C" int fissure_exchange(i64 k, const i64* ptr, const i32* col, const double* w, const double* volume, const double* scale,
-                                double dimension, double* shift, int threads) {
-  return guard([&] {
-    parallel_for(k, 8, threads, [&](i64 lo, i64 hi, int) {
-      for (i64 i = lo; i < hi; ++i) {
-        const double a = scale[i];
-        double sum = 0.0;
-        for (i64 s = ptr[i]; s < ptr[i + 1]; ++s) {
-          const i32 middle = col[s];
-          double endpoint = 0.0;
-          for (i64 t = ptr[middle]; t < ptr[middle + 1]; ++t) {
-            const double b = scale[col[t]];
-            const double distance = (a - b) * (a - b) / (a * b);
-            endpoint += w[t] * (-std::expm1(-dimension * std::log1p(0.25 * distance)) * distance);
-          }
-          sum += w[s] * (endpoint / volume[middle]);
-        }
-        shift[i] = std::log1p(sum / volume[i]);
-      }
-    });
-  });
 }
 
 // Nearest-neighbour chains for weighted Ward linkage: reciprocal neighbours
@@ -98,48 +73,6 @@ extern "C" int fissure_ward(i64 k, i64 d, double* mass, double* centre, i64* joi
       for (i64 h = 0; h < d; ++h) centre[i * d + h] += (centre[j * d + h] - centre[i * d + h]) * share;
       mass[j] = 0.0;
     }
-  });
-}
-
-// Conductance between blocks i and j when every other block floats. Removing a
-// node joins its neighbours in proportion to their links (the star-mesh rule),
-// so conductances are only ever added. Sparse nodes leave first. q is k x k,
-// symmetric, and is overwritten.
-extern "C" int fissure_bypass(i64 k, double* q, i64 i, i64 j, double* conductance) {
-  return guard([&] {
-    std::vector<i64> live, near, degree(static_cast<std::size_t>(k), 0);
-    for (i64 a = 0; a < k; ++a) {
-      for (i64 b = 0; b < k; ++b) degree[static_cast<std::size_t>(a)] += a != b && q[a * k + b] > 0.0;
-      if (a != i && a != j && degree[static_cast<std::size_t>(a)]) live.push_back(a);
-    }
-    std::vector<u8> gone(static_cast<std::size_t>(k), 0);
-    while (!live.empty()) {
-      std::size_t at = 0;
-      for (std::size_t t = 1; t < live.size(); ++t) {
-        if (degree[static_cast<std::size_t>(live[t])] < degree[static_cast<std::size_t>(live[at])]) at = t;
-      }
-      const i64 c = live[at];
-      live.erase(live.begin() + static_cast<std::ptrdiff_t>(at));
-      gone[static_cast<std::size_t>(c)] = 1;
-      near.clear();
-      double total = 0.0;
-      for (i64 a = 0; a < k; ++a) {
-        if (gone[static_cast<std::size_t>(a)] || !(q[c * k + a] > 0.0)) continue;
-        near.push_back(a);
-        total += q[c * k + a];
-      }
-      for (i64 a : near) {
-        const double share = q[c * k + a] / total;
-        double* row = q + a * k;
-        for (i64 b : near) {
-          if (a == b) continue;
-          degree[static_cast<std::size_t>(a)] += row[b] == 0.0;
-          row[b] += share * q[c * k + b];
-        }
-        --degree[static_cast<std::size_t>(a)];
-      }
-    }
-    *conductance = q[i * k + j];
   });
 }
 

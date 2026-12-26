@@ -1,4 +1,4 @@
-// Blocks of rows: moments, a common metric, and the products of two blocks that
+// Blocks of rows: moments, and the products of two blocks that
 // a merge test needs. A block is a list of rows about their mean; it is read
 // where the caller keeps it, or used through its d x d scatter matrix.
 #pragma once
@@ -195,113 +195,6 @@ inline void block_moments(const Measure& m, const Blocks& blocks, i64 k, double*
   });
 }
 
-// Metric of the blocks: along each common axis of the pooled scatter W and of
-// the centres C, the variance is one row's share of W plus that of the centres,
-//   A = W / n + C' C / (k - 1).
-// Rows are divided by the root of W first. There the centres span r directions
-// v_i with singular values s_i, and the root of A^-1 is
-//   sqrt(n) I + sum_i (1 / sqrt(1 / n + s_i^2 / (k - 1)) - sqrt(n)) v_i v_i'.
-// Factoring A itself would square the ratio of the two scales.
-class Metric {
- public:
-  Metric(const double* pooled, i64 d, const double* centres, i64 k, double n, int threads) : d_(d), root_(std::sqrt(n)), factor_(pooled, d, threads) {
-    if (!factor_.valid()) return;
-    Buffer<double> z(k * d), u(k * std::min(k, d)), v(std::min(k, d) * d);
-    std::copy_n(centres, k * d, z.data());
-    factor_.solve(z.data(), k);
-    std::vector<double> s(static_cast<std::size_t>(std::min(k, d)));
-    r_ = thin_svd(z.data(), k, d, u.data(), s.data(), v.data(), threads);
-    free_ = static_cast<double>(d - r_);
-    for (i64 i = 0; i < r_; ++i) free_ += 1.0 / (1.0 + s[static_cast<std::size_t>(i)] * s[static_cast<std::size_t>(i)]);
-    if (!r_) return;
-    Buffer<double> upright(d * r_);
-    for (i64 i = 0; i < r_; ++i) {
-      const double own = s[static_cast<std::size_t>(i)] / std::sqrt(std::max(1.0, static_cast<double>(k - 1)));
-      const double change = 1.0 / std::hypot(1.0 / root_, own) - root_;
-      for (i64 h = 0; h < d; ++h) {
-        upright[h * r_ + i] = v[i * d + h];
-        v[i * d + h] *= change;
-      }
-    }
-    along_ = std::make_unique<RightFactor>(upright.data(), d, r_);
-    back_ = std::make_unique<RightFactor>(v.data(), r_, d);
-  }
-  bool valid() const { return factor_.valid(); }
-  i64 stored() const { return factor_.width() * factor_.width() + 2 * d_ * r_; }
-  void write(double* out, i32& rank, double& scale) const {
-    rank = static_cast<i32>(r_);
-    scale = root_;
-    factor_.write(out);
-    out += factor_.width() * factor_.width();
-    if (r_) {
-      along_->write(out);
-      back_->write(out + d_ * r_);
-    }
-  }
-  // Dimensions left to the spread once the centres have claimed theirs.
-  double free_dimension() const { return free_; }
-
-  void apply(double* x, i64 m, int threads) const {
-    const i64 grain = std::max<i64>(kStrip, (i64{1} << 18) / (d_ * d_) / kStrip * kStrip);
-    parallel_for(m, grain, threads, [&](i64 a, i64 b, int) { apply(x + a * d_, b - a); });
-  }
-
-  // Turn m rows into rows y with |y|^2 = x A^-1 x'.
-  void apply(double* x, i64 m) const {
-    factor_.solve(x, m);
-    std::vector<double> t(static_cast<std::size_t>(m * r_)), y(static_cast<std::size_t>(r_ ? m * d_ : 0));
-    if (r_) {
-      along_->multiply(x, m, t.data());
-      back_->multiply(t.data(), m, y.data());
-    }
-    for (i64 e = 0; e < m * d_; ++e) x[e] = root_ * x[e] + (r_ ? y[static_cast<std::size_t>(e)] : 0.0);
-  }
-
- private:
-  i64 d_, r_ = 0;
-  double root_, free_ = 0.0;
-  Factor factor_;
-  std::unique_ptr<RightFactor> along_, back_;
-};
-
-// Sums of q = |x - mean_b|^2 in a metric and of q^2 over each block.
-inline void whitened_moments(const Measure& m, const Blocks& blocks, i64 k, const double* mean, const Metric& metric,
-                             double* second, double* fourth, int threads) {
-  const i64 d = m.dimension();
-  const Loader load(m, threads);
-  constexpr i64 kPiece = 256;
-  struct Piece {
-    i64 block, lo, hi;
-  };
-  std::vector<Piece> pieces;
-  for (i64 b = 0; b < k; ++b) {
-    if (blocks.start[b + 1] - blocks.start[b] <= 1) continue;
-    for (i64 t = blocks.start[b]; t < blocks.start[b + 1]; t += kPiece) pieces.push_back({b, t, std::min(blocks.start[b + 1], t + kPiece)});
-  }
-  std::vector<double> two(pieces.size()), four(pieces.size());
-  Pool::instance().run(static_cast<i64>(pieces.size()), threads, [&](i64 q, int) {
-    const Piece& e = pieces[static_cast<std::size_t>(q)];
-    const i64 count = e.hi - e.lo;
-    std::vector<double> x(static_cast<std::size_t>(count * d));
-    load.centred(blocks.item.data() + e.lo, count, mean + e.block * d, x.data());
-    metric.apply(x.data(), count);
-    double a = 0.0, b = 0.0;
-    for (i64 t = 0; t < count; ++t) {
-      const double r2 = squared_norm(x.data() + t * d, d);
-      a += r2;
-      b += r2 * r2;
-    }
-    two[static_cast<std::size_t>(q)] = a;
-    four[static_cast<std::size_t>(q)] = b;
-  });
-  std::fill(second, second + k, 0.0);
-  std::fill(fourth, fourth + k, 0.0);
-  for (std::size_t q = 0; q < pieces.size(); ++q) {
-    second[pieces[q].block] += two[q];
-    fourth[pieces[q].block] += four[q];
-  }
-}
-
 struct Block {
   const u32* rows;      // canonical positions
   i64 count;
@@ -320,11 +213,9 @@ inline void block_scatter(const Loader& load, const Block& b, i64 d, double* out
   add_scatter(b.count, d, [&](i64 lo, i64 hi, double* x) { load.centred(b.rows + lo, hi - lo, b.mean, x); }, out, threads);
 }
 
-// Sum of the scatter matrices of several blocks: each about its own mean, or
-// all of them about a common one.
-inline void sum_scatter(const Loader& load, const Block* block, i64 k, i64 d, const double* mean, double* out, int threads) {
+// Sum of the scatter matrices of several blocks, each about its own mean.
+inline void sum_scatter(const Loader& load, const Block* block, i64 k, i64 d, double* out, int threads) {
   std::fill(out, out + d * d, 0.0);
-  std::vector<double> step(static_cast<std::size_t>(d));
   std::vector<const Block*> open;  // without a matrix: from their rows
   std::vector<i64> start{0};
   for (i64 b = 0; b < k; ++b) {
@@ -333,81 +224,18 @@ inline void sum_scatter(const Loader& load, const Block* block, i64 k, i64 d, co
       start.push_back(start.back() + block[b].count);
       continue;
     }
-    if (mean) {
-      for (i64 h = 0; h < d; ++h) step[static_cast<std::size_t>(h)] = block[b].mean[h] - mean[h];
-    }
     parallel_for(d, std::max<i64>(1, (i64{1} << 16) / d), threads, [&](i64 lo, i64 hi, int) {
-      for (i64 i = lo; i < hi; ++i) {
-        const double f = static_cast<double>(block[b].count) * step[static_cast<std::size_t>(i)];
-        for (i64 j = 0; j < d; ++j) out[i * d + j] += block[b].dense[i * d + j] + f * step[static_cast<std::size_t>(j)];
-      }
+      for (i64 e = lo * d; e < hi * d; ++e) out[e] += block[b].dense[e];
     });
   }
   add_scatter(start.back(), d, [&](i64 a, i64 b, double* x) {
     std::size_t q = static_cast<std::size_t>(std::upper_bound(start.begin(), start.end(), a) - start.begin()) - 1;
     for (i64 t = a; t < b; ++q) {
       const i64 end = std::min(b, start[q + 1]);
-      load.centred(open[q]->rows + (t - start[q]), end - t, mean ? mean : open[q]->mean, x + (t - a) * d);
+      load.centred(open[q]->rows + (t - start[q]), end - t, open[q]->mean, x + (t - a) * d);
       t = end;
     }
   }, out, threads);
-}
-
-// Log ratio of the observed concentration of q over a block to that of a
-// Gaussian with the same scatter.
-inline void concentration(const Loader& load, const Block* block, i64 k, i64 d, const Metric& metric, const double* second,
-                          const double* fourth, double* log_ratio, double* variance, int threads) {
-  // A large block needs two matrices: as many at once as fit into a tile.
-  const int team = static_cast<int>(std::max<i64>(1, std::min<i64>(threads, (i64{1} << 25) / (16 * d * d))));
-  Pool::instance().run(k, team, [&](i64 b, int) {
-    log_ratio[b] = 0.0;
-    if (variance) variance[b] = 0.0;
-    const Block& own = block[b];
-    if (own.count <= 1 || second[b] == 0.0) return;
-    // The whitened scatter, or the Gram matrix of whitened rows, which has
-    // the same non-zero spectrum.
-    const bool wide = own.count < d;
-    const i64 side = wide ? own.count : d;
-    Buffer<double> g(side * side);
-    {
-      Buffer<double> x(side * d);
-      if (wide) {
-        load.centred(own.rows, side, own.mean, x.data());
-        metric.apply(x.data(), side, threads);
-        cross(x.data(), side, x.data(), side, d, g.data(), threads);
-      } else {
-        if (own.dense) std::copy(own.dense, own.dense + d * d, x.data());
-        else block_scatter(load, own, d, x.data(), threads);
-        metric.apply(x.data(), d, threads);
-        transpose(x.data(), d, d, g.data(), threads);
-        metric.apply(g.data(), d, threads);
-      }
-    }
-    double tr_g = 0.0;
-    for (i64 i = 0; i < side; ++i) tr_g += g[i * side + i];
-    if (tr_g == 0.0) return;
-    for (double& v : g) v /= second[b];
-    const double n = static_cast<double>(own.count), t2 = squared_norm(g.data(), side * side);
-    const double expected = (1.0 + 2.0 * t2) * (n - 1.0) / (n + 1.0);
-    log_ratio[b] = std::log(n * fourth[b] / (second[b] * second[b]) / expected);
-    const double f = n - 1.0;
-    if (!variance || f <= 2.0) return;
-    // Take off the mean 1 / f on the f dimensions. Rows leave their common
-    // mean out; a d x d scatter leaves f - d of the dimensions empty.
-    for (i64 i = 0; i < side; ++i) {
-      g[i * side + i] -= 1.0 / f;
-      if (!wide) continue;
-      for (i64 j = 0; j < side; ++j) g[i * side + j] += 1.0 / (f * n);
-    }
-    const double empty = wide ? 0.0 : f - static_cast<double>(d);
-    // tr E^4 = |E E'|^2, one symmetric product.
-    Buffer<double> square(side * side);
-    add_scatter(side, side, [&](i64 lo, i64 hi, double* out) { std::copy(g.data() + lo * side, g.data() + hi * side, out); }, square.data(), threads);
-    const double u = squared_norm(g.data(), side * side) + empty / (f * f);
-    const double v = squared_norm(square.data(), side * side) + empty / (f * f * f * f);
-    const double numerator = std::max(0.0, (f * f + 6.0 * f + 12.0) * u * u + 2.0 * f * (f + 2.0) * v);
-    variance[b] = 8.0 * (f - 2.0) * numerator / ((f + 2.0) * (f + 2.0) * (f + 4.0) * (f + 6.0)) / (expected * expected);
-  });
 }
 
 // out = v S for q vectors v (q x d).
@@ -771,39 +599,6 @@ inline void line(const Loader& load, const Block& a, const Block& b, const doubl
   out[1] = gap * gap;
   out[2] = cut.variance() / units / units;
   out[3] = above.variance() / units / units;
-}
-
-// l += A S A' for r directions A, given as the right factor A' (d x r).
-inline void add_projected(const Loader& load, const Block& b, const double* axes, const RightFactor& upright, i64 r, i64 d, double* l, int threads,
-                          const RightFactor* lifted_upright = nullptr) {
-  if (b.dense) {
-    Buffer<double> y(r * d), s(r * r);
-    product(axes, r, d, b.dense, d, y.data(), threads);
-    parallel_for(r, kStrip, threads_for(r * r * d, i64{1} << 18, threads), [&](i64 lo, i64 hi, int) { upright.multiply(y.data() + lo * d, hi - lo, s.data() + lo * r); });
-    for (i64 e = 0; e < r * r; ++e) l[e] += s[e];
-    return;
-  }
-  Buffer<double> lifted, middle, turned;
-  const double* mean = load.lift(b.mean, 1, middle, threads);
-  d = load.columns();
-  const RightFactor* active = lifted_upright;
-  std::unique_ptr<RightFactor> own;
-  if (!active) {
-    const double* wide = load.lift(axes, r, lifted, threads);
-    if (wide != axes) {
-      turned.reset(d * r);
-      transpose(wide, r, d, turned.data(), threads);
-      own = std::make_unique<RightFactor>(turned.data(), d, r, threads);
-      active = own.get();
-    } else {
-      active = &upright;
-    }
-  }
-  add_scatter(b.count, r, [&](i64 lo, i64 hi, double* out) {
-    std::vector<double> z(static_cast<std::size_t>((hi - lo) * d));
-    load.plain(b.rows + lo, hi - lo, mean, z.data());
-    active->multiply(z.data(), hi - lo, out);
-  }, l, threads, r * d / 4);
 }
 
 }  // namespace fissure

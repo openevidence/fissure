@@ -106,13 +106,20 @@ _worker = threading.local()
 
 
 @contextmanager
-def team(slots):
-    previously = getattr(_worker, "slots", None)
-    _worker.slots = slots
+def team(slots, crew):
+    """Kernels of this thread run on slots() processors, and at most crew() of its jobs side by side."""
+    previously = getattr(_worker, "slots", None), getattr(_worker, "crew", None)
+    _worker.slots, _worker.crew = slots, crew
     try:
         yield
     finally:
-        _worker.slots = previously
+        _worker.slots, _worker.crew = previously
+
+
+def crew():
+    """Jobs that this thread may run side by side."""
+    limit = getattr(_worker, "crew", None)
+    return threads() if limit is None else limit()
 
 
 def threads():
@@ -453,26 +460,6 @@ class Upright:
             _lib.fissure_upright_free(handle)
 
 
-class Metric:
-    """Common metric of blocks: one row's share of their pooled scatter plus that of the centres."""
-
-    def __init__(self, pooled, centres, n):
-        make = _lib.fissure_metric
-        make.restype = c_void_p
-        free = np.empty(1)
-        k, d = centres.shape
-        handle = make(_at(np.ascontiguousarray(pooled)), c_int64(d), _at(np.ascontiguousarray(centres)), c_int64(k),
-                      c_double(n), _at(free), c_int(threads()))
-        if not handle:
-            raise ArithmeticError("The pooled scatter lost positive definiteness.")
-        self.handle, self.dimension = c_void_p(handle), float(free[0])
-
-    def __del__(self):
-        handle, self.handle = getattr(self, "handle", None), None
-        if handle:
-            _lib.fissure_metric_free(handle)
-
-
 class Contacts:
     """The reversible contact measure, owned by the kernels and viewed as arrays."""
 
@@ -481,14 +468,17 @@ class Contacts:
         make = _lib.fissure_connections
         make.restype = c_void_p
         n = len(sites)
-        self._handle = make(sites.ref, _at(spread), _at(count), _at(idx), c_int64(idx.shape[1]), c_int64(columns), _at(width),
-                            _at(population), _at(inverse), _at(state), _at(saved), c_int(threads()))
-        if not self._handle:
+        self._own(make(sites.ref, _at(spread), _at(count), _at(idx), c_int64(idx.shape[1]), c_int64(columns), _at(width),
+                       _at(population), _at(inverse), _at(state), _at(saved), c_int(threads())), n, count, state, spread)
+
+    def _own(self, handle, n, count, state, spread):
+        self._handle = handle
+        if not handle:
             raise MemoryError("Not enough memory for the contact graph.")
         nnz, clock = c_int64(), c_double()
         ptr, col, w, v = (c_void_p() for _ in range(4))
         _lib.fissure_contacts_view(c_void_p(self._handle), byref(nnz), byref(ptr), byref(col), byref(w), byref(v), byref(clock))
-        self.n, self.nnz, self.clock, self.state = n, nnz.value, clock.value, state
+        self.n, self.nnz, self.clock, self.count, self.state, self.spread = n, nnz.value, clock.value, count, state, spread
 
         def view(p, kind, size):
             return np.ctypeslib.as_array(ctypes.cast(p, POINTER(kind)), (size,)) if size else np.empty(0, kind)
@@ -503,6 +493,17 @@ class Contacts:
         if handle:
             self.ptr = self.col = self.w = self.v = None
             _lib.fissure_contacts_free(c_void_p(handle))
+
+    def among(self, sites, scale):
+        """The contacts among some sites, listed in ascending order, with squared lengths times ``scale``."""
+        make = _lib.fissure_restrict
+        make.restype = c_void_p
+        part = object.__new__(Contacts)
+        part.device = self.device
+        handle = make(c_void_p(self._handle), c_int64(len(sites)), _at(sites), c_double(scale), c_int(threads()))
+        spread = None if self.spread is None else self.spread[sites] * scale
+        part._own(handle, len(sites), self.count[sites], np.unique(self.state[sites], return_inverse=True)[1], spread)
+        return part
 
     def components(self):
         labels = np.empty(self.n, np.int32)
@@ -537,10 +538,8 @@ class Contacts:
         return ptr, col[:size].copy(), w[:size].copy()
 
     def arrange(self, labels):
-        """Hand the contacts over to a layout with one contiguous range per label."""
-        layout = Arrangement(self, np.ascontiguousarray(labels, dtype=np.int32))
-        self.__del__()
-        return layout
+        """A layout with one contiguous range of sites per label."""
+        return Arrangement(self, np.ascontiguousarray(labels, dtype=np.int32))
 
 
 class Arrangement:
@@ -550,9 +549,10 @@ class Arrangement:
         make = _lib.fissure_arrange_device if getattr(contacts, "device", False) else _lib.fissure_arrange
         make.restype = c_void_p
         self._handle = make(c_int64(contacts.n), _at(contacts.ptr), _at(contacts.col), _at(contacts.w), _at(contacts.v),
-                            _at(labels), c_int64(int(labels.max()) + 1), c_int(threads()))
+                            _at(contacts.count), _at(labels), c_int64(int(labels.max()) + 1), c_int(threads()))
         if not self._handle:
             raise MemoryError("Not enough memory to arrange the contact graph.")
+        self.k = int(labels.max()) + 1
 
     def __del__(self):
         handle, self._handle = getattr(self, "_handle", None), None
@@ -565,10 +565,10 @@ class Arrangement:
         call("fissure_pairs", c_void_p(self._handle), len(pairs), *self._lists([labels for pair in pairs for labels in pair]), out)
         return out
 
-    def mouths(self, sets, conducts):
-        """The same of single label sets against all other conducting labels as one conductor without end."""
+    def mouths(self, sets):
+        """The same of single label sets against all other labels as one conductor without end."""
         out = np.empty((len(sets), 4))
-        call("fissure_mouths", c_void_p(self._handle), len(sets), *self._lists(sets), conducts, out)
+        call("fissure_mouths", c_void_p(self._handle), len(sets), *self._lists(sets), np.ones(self.k, np.uint8), out)
         return out
 
     @staticmethod
@@ -577,12 +577,3 @@ class Arrangement:
         start = np.zeros(len(sets) + 1, np.int64)
         np.cumsum([len(s) for s in sets], out=start[1:])
         return start, np.array([b for s in sets for b in s], np.int32)
-
-
-def multilevel(ptr, col, w):
-    """Block moves on a small mesh of integer weights, from singletons."""
-    n = len(ptr) - 1
-    labels = np.empty(n, np.int32)
-    call("fissure_multilevel", n, np.ascontiguousarray(ptr, dtype=np.int64), np.ascontiguousarray(col, dtype=np.uint16),
-         np.ascontiguousarray(w, dtype=np.float64), labels)
-    return labels

@@ -26,6 +26,7 @@ from scipy import sparse
 
 from ._graph import _build_graph, _contacts, graph, shell
 from ._knn import CAPACITY, query_knn, resolve_device
+from ._parts import Part, assemble, level, name
 from ._propose import contract, propose, refine
 from ._stats import coarsen
 from ._support import Rows, _QR_TILE, _read, quadrature, tiles
@@ -267,6 +268,62 @@ def _hierarchy(w, z, sites, count):
         for i, j in pairs[np.argsort(increase, kind="stable")]:
             link(active[i], active[j], np.inf)
     return z, tree, leaf_mass, leaf_centres, join_scores
+
+
+def _infer(x, dimension, owner, graph):
+    """Proposals, groups, pairs tested and merges of one connected table."""
+    *walk, state, spread = graph
+    coarse = propose(walk[0], state)
+    proposal = refine(walk[0], coarse)
+    z, tested, merges, reach = coarsen(x, dimension, owner, coarse, proposal, *walk, spread)
+    if z.max() > 0:
+        parts, more = _settle(x, owner, graph, z)
+        touching = contract(walk[0], name(parts, len(z))).tocsr()
+        into, joins = level(parts, touching.indptr, touching.indices, reach)
+        z, proposal, merges = assemble(parts, into, joins, len(z))
+        tested += more
+    return proposal, z, tested, merges
+
+
+def _settle(x, owner, graph, z):
+    """Take every group for the whole table until nothing splits any more.
+
+    A group found among many others is judged on the scale of all of them.
+    What holds for a table has to hold for each of its groups, on its own
+    rows and its own contacts. Returns the parts and the pairs tested.
+    """
+    w, energy, variation, clock, state, spread = graph
+    home_of = z[owner]
+    todo = [(np.flatnonzero(z == g), g, np.flatnonzero(home_of == g)) for g in reversed(range(int(z.max()) + 1))]
+    parts, tested = [], 0
+    while todo:
+        sites, home, rows = todo.pop()
+        own = Rows(x.raw[rows])
+        local = np.searchsorted(sites, owner[rows]).astype(owner.dtype)
+        values = own.span()
+        proposal = label = np.zeros(len(sites), dtype=np.int32)
+        merges = []
+        if len(sites) > 1:
+            length = x.unit / own.unit
+            among = [m[sites][:, sites].tocsr() for m in (w, energy / length**2, variation / length)]
+            for m in among:
+                m.sort_indices()
+            states = np.unique(state[sites], return_inverse=True)[1]
+            within = None if spread is None else spread[sites] * length**2
+            coarse = propose(among[0], states)
+            proposal = refine(among[0], coarse)
+            label, pairs, merges, _ = coarsen(own, len(values), local, coarse, proposal, *among, clock, within)
+            tested += pairs
+        groups = int(label.max()) + 1
+        if groups > 1:
+            found = label[local]
+            todo += [(sites[label == g], home, rows[found == g]) for g in reversed(range(groups))]
+            continue
+        n, scale = len(rows), own.unit / x.unit
+        centre = (own.mean * own.unit + (own.origin - x.origin)) / x.unit - x.mean
+        error = scale * scale * float(values.sum()) / (n * (n - 1.0)) if n > 1 else 0.0
+        parts.append(Part(sites, home, n, centre, error, proposal, merges))
+    return parts, tested
 
 
 def _compose_components(children, origin, unit, mean):
@@ -864,10 +921,8 @@ def _fit_cc_from_knn_worker(payload):
         x.order = order
         x.starts = starts
 
-        z_pilot = propose(w, state)
-        z_cand = refine(w, z_pilot)
+        z_cand, z, comparisons, merges = _infer(x, len(eigenvalues), owner, (w, energy, variation, clock, state, spread))
         candidates = int(z_cand.max()) + 1
-        z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state, pilot=z_pilot)
         z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
         cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(
             z_cand, merges, sites, count
@@ -1160,10 +1215,8 @@ class Fissure:
                 self._join_scores_ = join_scores
                 return self
 
-            z_pilot = propose(w, state)
-            z_cand = refine(w, z_pilot)
+            z_cand, z, comparisons, merges = _infer(x, len(eigenvalues), owner, (w, energy, variation, clock, state, spread))
             candidates = int(z_cand.max()) + 1
-            z, comparisons, merges = coarsen(x, eigenvalues, owner, z_cand, w, energy, variation, clock, state=state, pilot=z_pilot)
             z, tree, leaf_mass, leaf_centres_norm, join_scores = _hierarchy(w, z, sites, count)
             cand_ref, cand_joins, cand_margins, cand_centres_norm = _fine_hierarchy_full(z_cand, merges, sites, count)
             leaf_centres_raw = (leaf_centres_norm + mean) * unit + origin

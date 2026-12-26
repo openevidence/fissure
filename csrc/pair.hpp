@@ -21,13 +21,14 @@ struct Arrangement {
   Buffer<u16> col;
   Buffer<double> energy, contact_area;
   Buffer<double> v;
+  Buffer<double> rows;     // observations at every site
   // Sums of the contacts of every site with every proposal it touches.
   Buffer<i64> near;
   Buffer<u16> block;
   Buffer<double> weight, heat, area;
   std::vector<double> flow;  // energy between proposals, k x k
 
-  Arrangement(const Csr& g, const double* variance, const i32* label, i64 blocks, int threads) : n(g.n), k(blocks) {
+  Arrangement(const Csr& g, const double* variance, const i64* count, const i32* label, i64 blocks, int threads) : n(g.n), k(blocks) {
     start.reset(k + 1);
     for (i64 i = 0; i < n; ++i) ++start[label[i] + 1];
     for (i64 b = 0; b < k; ++b) start[b + 1] += start[b];
@@ -41,10 +42,12 @@ struct Arrangement {
       }
     }
     v.reset(n);
+    rows.reset(n);
     ptr.reset(n + 1);
     near.reset(n + 1);
     for (i64 t = 0; t < n; ++t) {
       v[t] = variance[from[t]];
+      rows[t] = static_cast<double>(count[from[t]]);
       ptr[t + 1] = ptr[t] + g.ptr[from[t] + 1] - g.ptr[from[t]];
     }
     col.reset(std::max<i64>(1, ptr[n]));
@@ -108,7 +111,7 @@ struct Arrangement {
 struct PairGeometry {
   double residual;     // boundary conductance times resistance, minus one
   double conductance;  // energy crossing the boundary
-  double perimeter;    // best aligned contour per unit of transported charge
+  double perimeter;    // width of the passage per unit of transported charge
   double mass;         // harmonic volume of the pair
 };
 
@@ -137,7 +140,6 @@ class Pair {
       if (conducts[b] && !side_[static_cast<std::size_t>(b)]) side_[static_cast<std::size_t>(b)] = 2;
     }
     alone_ = true;
-    if (exit_.size() < static_cast<std::size_t>(n_)) exit_.resize(static_cast<std::size_t>(n_));
     return measure(threads);
   }
 
@@ -170,6 +172,11 @@ class Pair {
     return out;
   }
   PairGeometry finish(int threads, PairGeometry out) {
+    if (alone_) {  // no passage to measure
+      for (const Segment& e : segment_) std::fill(wide_.data() + e.base + e.lo, wide_.data() + e.base + e.hi, 0.0);
+      std::fill(side_.begin(), side_.end(), u8{0});
+      return out;
+    }
     Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
       const auto [begin, end] = share(load_, rank, size);
       const Member me{rank, begin, end, barrier};
@@ -192,7 +199,7 @@ class Pair {
     Barrier& barrier;
   };
   static constexpr i64 kRows = 256;
-  static constexpr i64 kSums = 5;
+  static constexpr i64 kSums = 7;
 
   void plan(const i32* left, i64 lefts, const i32* right, i64 rights) {
     pieces_ = lefts + rights;
@@ -245,7 +252,7 @@ class Pair {
       std::array<double, kSums> t{};
       for (i64 row = e.lo; row < e.hi; ++row) {
         const i64 i = e.base + row;
-        double volume = 0.0, total = 0.0, across = 0.0, area = 0.0;
+        double volume = 0.0, total = 0.0, across = 0.0, area = 0.0, passed = 0.0;
         for (i64 c = g_.near[i]; c < g_.near[i + 1]; ++c) {
           const u8 part = side_[g_.block[c]];
           if (!part) continue;
@@ -254,8 +261,8 @@ class Pair {
           if (part == e.side + 1) continue;
           across += g_.heat[c];
           area += g_.area[c];
+          passed += g_.weight[c];
         }
-        if (alone_) exit_[static_cast<std::size_t>(row)] = area;
         volume_[row] = volume;
         s_[row] = total;
         boundary_[row] = across;
@@ -263,6 +270,9 @@ class Pair {
         t[1] += total;
         t[2] += across;
         t[3] += area;
+        t[4] += passed;
+        t[5] += passed * passed / g_.rows[i];
+        t[6] += g_.rows[i];
       }
       sums_[0][static_cast<std::size_t>(q)] = t;
     });
@@ -273,6 +283,10 @@ class Pair {
       heat_ = {heat[0], alone_ ? 1.0 : heat[1]};
       conductance_ = conductance;
       cut_ = by_side(0, 3)[0];
+      // As many rows as set the passage, to first order in each of them.
+      const double passed = by_side(0, 4)[0];
+      crossing_ = passed * passed / over_all(0, 5);
+      rows_ = over_all(0, 6);
       coarsen();
     }
     const double root = std::sqrt(conductance);
@@ -498,6 +512,26 @@ class Pair {
   // Unit injection has contrast F across each voltage level. F^2 times the
   // squared correlation with the original indicator discounts a small spurious
   // contour; the input boundary, where both are one, joins the minimisation.
+  // The passage is as wide as its mean contour, unless the rows that cross it
+  // support that it is as narrow as its thinnest one, over the mean share of
+  // the current that all contours carry. These m rows would be m u, with u =
+  // mean / thin, under the first reading. A Poisson count tells the two apart
+  // by m (u - 1 - log u) nats, against the n / (m u) places at which a gap
+  // can appear by chance: regions that should hold as many rows. The log width
+  // is the mean under these odds.
+  //
+  // No passage is narrower than its thinnest contour. Where the mean one is,
+  // the sides themselves thin out, as the arms of a heavy-tailed cloud do.
+  double passage(double thinnest, double share, double mean) const {
+    if (!(thinnest < mean)) return thinnest;
+    const double thin = thinnest / share;
+    if (!(thin < mean)) return mean;
+    if (!(thin > 0.0)) return thin;
+    const double gap = std::log(mean) - std::log(thin), places = std::max(1.0, rows_ / crossing_ * std::exp(-gap));
+    const double doubt = places * std::exp(crossing_ * (gap - std::expm1(gap)));
+    return thin * std::exp(gap * (doubt / (1.0 + doubt)));
+  }
+
   // At a single level t the reference's nonnegative decomposition has
   // four terms. Compute the three local terms in their prescribed orders.
   // The fourth arrives as an unordered list of straddling edges.
@@ -550,13 +584,15 @@ class Pair {
     double* suffix = column_.data();
     double back = 0.0;
     for (i64 t = n_ - 1; t-- > 0;) suffix[t] = back += weight[t + 1];
-    double carried = 0.0, transported = 0.0, prefix = 0.0, area = 0.0, upper = cut_;
+    double carried = 0.0, transported = 0.0, prefix = 0.0, area = 0.0, upper = cut_, swept = 0.0, work = 0.0;
     for (i64 t = 0; t + 1 < n_; ++t) {
       area += s_[t];
       carried += charge[t];
       prefix += weight[t];
-      const double width = level[t + 1] - level[t], square = carried * carried;
+      const double width = level[t + 1] - level[t], square = carried * carried, spent = std::abs(carried) * width;
       transported += square * width;
+      swept += area * spent;
+      work += spent;
       const double alignment = square * square * mass / (suffix[t] / (1.0 + suffix[t] / prefix));
       inverse_[t] = kInf;
       if (width > 0.0 && alignment > 0.0) {
@@ -578,7 +614,7 @@ class Pair {
       if (lo && lo + kSpan < n_ && !device_->flux(g_, n_, rank_.data(), nullptr, static_cast<int>(lo), across_)) return false;
       best = std::min(best, exact_level(selected) / x_[selected]);
     }
-    focused_ = best / (transported / resistance);
+    focused_ = passage(best, transported / resistance, swept / work);
     return true;
   }
 
@@ -589,7 +625,6 @@ class Pair {
       sort_values(x_.data(), n_, from, to);
       if (from != order_.data()) order_.swap(other_);
       between_.assign(static_cast<std::size_t>(spans_ * spans_), 0.0);
-      ground_.assign(static_cast<std::size_t>(spans_), 0.0);
       next_.store(0, std::memory_order_relaxed);
     }
     me.barrier.wait();
@@ -601,7 +636,6 @@ class Pair {
         level[t] = x_[row];
         charge[t] = current_[row];
         weight[t] = volume_[row];
-        if (alone_) boundary_[t] = exit_[row];
       }
       for (i64 row = e.lo; row < e.hi; ++row) inverse_[row] = static_cast<double>(e.base + row);
     });
@@ -616,7 +650,7 @@ class Pair {
     if (!me.rank) {
       focused_ok_ = remote_ = false;
       error_ = nullptr;
-      if (device_ && !alone_ && load_.back() >= kRows * kRows * 4) {
+      if (device_ && load_.back() >= kRows * kRows * 4) {
         try {
           focused_ok_ = focus(level, charge, weight, mass, resistance);
           if (focused_ok_) remote_ = true;
@@ -638,7 +672,7 @@ class Pair {
     if (me.rank) return 0.0;
     if (focused_ok_) return focused_;
 
-    // Contacts from spans before q to spans after q. The ground comes before all.
+    // Contacts from spans before q to spans after q.
     std::vector<double> over(static_cast<std::size_t>(spans_), 0.0);
     auto pass = [&](const double* from, i64 after) {
       double beyond = 0.0;
@@ -647,26 +681,22 @@ class Pair {
         beyond += from[q];
       }
     };
-    if (alone_) pass(ground_.data(), 0);
     for (i64 a = 0; a < spans_; ++a) pass(between_.data() + a * spans_, a + 1);
     double* suffix = column_.data();
-    double behind = 0.0, carried = 0.0, transported = 0.0, prefix = 0.0, best = cut_;
+    double behind = 0.0, carried = 0.0, transported = 0.0, prefix = 0.0, best = cut_, swept = 0.0, work = 0.0;
     for (i64 t = n_ - 1; t-- > 0;) suffix[t] = behind += weight[t + 1];
-    if (alone_) {
-      // The ground lies at zero, takes the whole current and has no end.
-      carried = -1.0;
-      transported = level[0];
-      prefix = kInf;
-    }
     for (i64 t = 0; t + 1 < n_; ++t) {
       carried += charge[t];
       prefix += weight[t];
-      const double width = level[t + 1] - level[t], square = carried * carried;
+      const double width = level[t + 1] - level[t], square = carried * carried, spent = std::abs(carried) * width;
+      const double area = s_[t] + over[static_cast<std::size_t>(t / kSpan)];
       transported += square * width;
+      swept += area * spent;
+      work += spent;
       const double alignment = square * square * mass / (suffix[t] / (1.0 + suffix[t] / prefix));
-      if (width > 0.0 && alignment > 0.0) best = std::min(best, (s_[t] + over[static_cast<std::size_t>(t / kSpan)]) / alignment);
+      if (width > 0.0 && alignment > 0.0) best = std::min(best, area / alignment);
     }
-    return best / (transported / resistance);
+    return passage(best, transported / resistance, swept / work);
   }
 
   // Area of every prefix cut, from positive sums only: a contact between ranks
@@ -681,10 +711,6 @@ class Pair {
     double* row = between_.data() + q * spans_;
     for (i64 i = lo; i < hi; ++i) {
       const i64 u = site_of(i);
-      if (alone_) {
-        head[i - lo] = boundary_[static_cast<std::size_t>(i)];
-        ground_[static_cast<std::size_t>(q)] += boundary_[static_cast<std::size_t>(i)];
-      }
       for (i64 p = g_.ptr[u]; p < g_.ptr[u + 1]; ++p) {
         const i64 j = rank_[g_.col[p]];
         if (j < 0 || (j >= lo && j <= i)) continue;
@@ -729,7 +755,7 @@ class Pair {
   std::vector<u8> side_;
   i64 n_ = 0, pieces_ = 0, lefts_ = 0, spans_ = 0;
   bool lost_ = false, alone_ = false;
-  double conductance_ = 0.0, cut_ = 0.0;
+  double conductance_ = 0.0, cut_ = 0.0, crossing_ = 0.0, rows_ = 0.0;
   std::array<double, 2> heat_{};
   std::atomic<i64> next_{0};
   std::vector<i32> piece_;
@@ -737,14 +763,15 @@ class Pair {
   std::vector<i64> load_;
   std::vector<std::array<double, kSums>> sums_[2];
   std::vector<double> coarse_, lift_;
-  std::vector<double> volume_, current_, boundary_, root_, inverse_, column_, r_, p_, s_, x_, between_, exit_, ground_;
+  std::vector<double> volume_, current_, boundary_, root_, inverse_, column_, r_, p_, s_, x_, between_;
   std::vector<std::pair<u64, i32>> order_, other_;
 };
 
 // The arranged graph and the scratch of every thread that works on it.
 class Solver {
  public:
-  Solver(const Csr& g, const double* v, const i32* label, i64 k, int threads, bool device = false) : graph_(g, v, label, k, threads) {
+  Solver(const Csr& g, const double* v, const i64* count, const i32* label, i64 k, int threads, bool device = false)
+      : graph_(g, v, count, label, k, threads) {
     if (device) {
       if (Gpu* gpu = Gpu::get()) {
         try {

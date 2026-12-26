@@ -15,10 +15,11 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from .._parts import Part, assemble, level, name
 from . import _native
 from ._device import resolve_device
 from ._graph import contacts, query, shell
-from ._stats import coarsen
+from ._stats import coarsen, dense
 from ._support import _TILE, CAPACITY, Rows, quadrature, tiles
 
 
@@ -397,6 +398,111 @@ def _compose_components(children, origin, unit, mean):
     )
 
 
+def _pass(x, owner, count, graph):
+    """Propose and merge once. Lets go of the working space of the rows."""
+    coarse = graph.propose()
+    proposal = graph.refine(coarse)
+    try:
+        return (proposal, *coarsen(x, owner, count, coarse, proposal, graph))
+    finally:
+        for space in (x.blocks, x.store, x.projection):
+            if space is not None:
+                space.close()
+        # Blocks point back at their rows. Break the cycle before the
+        # next table needs this space for its input.
+        x._held.clear()
+
+
+def _settle(array, index, device, x, owner, count, graph, z):
+    """Fit every group of the first pass on its own, until every piece stays whole.
+
+    What holds for a table has to hold for each of its groups, on its own
+    rows and its own contacts. Returns the parts and the pairs tested.
+    """
+    k, d = int(z.max()) + 1, array.shape[1]
+    start, item = np.empty(k + 1, np.int64), np.empty(len(owner), np.uint32)
+    _native.serial("fissure_partition", len(owner), owner, np.ascontiguousarray(z, np.int32), k, start, item)
+    origin, unit, mean = x.source.origin, x.source.unit, x.source.mean
+    mapped = index is None and _native.RowStore.mapped(array)
+
+    def alone(path, sites, rows):
+        """The part that these rows are, or else the groups that they split into, and the pairs tested."""
+        row_ids = rows if index is None else index[rows]
+        paged_sub = mapped and len(rows) * array.itemsize * d > _native.RowStore.capacity
+        sub_file = None
+        try:
+            if paged_sub:
+                if int(rows[-1]) - int(rows[0]) + 1 == len(rows):
+                    sub_array = array[int(rows[0]):int(rows[-1]) + 1]
+                else:
+                    sub_file = tempfile.TemporaryFile()
+                    stride = array.itemsize * d
+                    width = max(1, _TILE // stride)
+                    first = 0
+                    while first < len(rows):
+                        begin = int(rows[first])
+                        last = np.searchsorted(rows, np.uint32(min(begin + width, _native.OWN)))
+                        part = array[begin:int(rows[last - 1]) + 1]
+                        try:
+                            batch = part if last - first == len(part) else part[rows[first:last] - begin]
+                            if sub_file.write(memoryview(batch)) != batch.nbytes:
+                                raise OSError("Incomplete settle row store.")
+                        finally:
+                            _native.serial("fissure_retire", _native.Source(part).ref)
+                        first = last
+                    sub_file.flush()
+                    sub_array = np.memmap(sub_file, dtype=array.dtype, mode="r", shape=(len(rows), d))
+                own = Rows(sub_array, None, device, pages=True)
+            else:
+                own = Rows(array, row_ids, device, pages=False)
+            local = np.searchsorted(sites, owner[rows]).astype(owner.dtype)
+            values = own.span()
+            if len(sites) == 1:
+                proposal, label, merges, pairs = np.zeros(1, np.int32), np.zeros(1, np.int32), [], 0
+            else:
+                proposal, label, pairs, merges, *_ = _pass(own, local, count[sites], graph.among(sites, (unit / own.source.unit) ** 2))
+            n, scale = len(rows), own.source.unit / unit
+            centre = (own.source.mean * own.source.unit + (own.source.origin - origin)) / unit - mean
+            error = scale * scale * float(values.sum()) / (n * (n - 1.0)) if n > 1 else 0.0
+        finally:
+            if sub_file is not None:
+                sub_file.close()
+        groups = int(label.max()) + 1
+        if groups > 1:
+            home = label[local]
+            return None, [(path + (g,), sites[label == g], rows[home == g]) for g in range(groups)], pairs
+        return Part(sites, path[0], n, centre, error, proposal, merges), [], pairs
+
+    def memory(sites, rows):
+        r_arr = np.asarray(rows)
+        base = _memory(np.asarray(sites), d) + (48 * r_arr if device else 0)
+        if mapped:
+            base = base + np.where(r_arr * (array.itemsize * d) > _native.RowStore.capacity, 3 * _native.RowStore.capacity, 0)
+        return base
+
+    todo = [((g,), np.flatnonzero(z == g), item[start[g]:start[g + 1]]) for g in range(k)]
+    parts, tested = {}, 0
+    while todo:
+        found = [None] * len(todo)
+
+        def fit(job):
+            found[job] = alone(*todo[job])
+
+        need = memory([len(sites) for _, sites, _ in todo], [len(rows) for _, _, rows in todo])
+        room = memory(len(z), len(owner))
+        if mapped:
+            avail = _available_memory()
+            if avail is not None:
+                room = min(room, max(int(need.min()), avail // 2))
+        _fit_together(fit, need, room, device)
+        paths, todo = [path for path, *_ in todo], []
+        for path, (part, more, pairs) in zip(paths, found):
+            tested += pairs
+            todo += more
+            if part is not None:
+                parts[path] = part
+    return [parts[path] for path in sorted(parts)], tested
+
 def _read(array, rows):
     """A few raw rows as binary64."""
     if np.issubdtype(array.dtype, np.complexfloating):
@@ -437,7 +543,7 @@ def _available_memory():
 def _parallelism(need, room):
     """Even the smallest jobs cannot run together beyond this count."""
     fit = int(np.count_nonzero(np.cumsum(np.sort(need)) <= room))
-    return min(_native.threads(), max(1, fit))
+    return min(_native.crew(), max(1, fit))
 
 
 def _side_by_side(work, need, room):
@@ -487,6 +593,25 @@ def _side_by_side(work, need, room):
             raise failure
         finally:
             failure = None
+
+
+def _fit_together(fit, need, room, device):
+    """Run fit(i) for all tables, several at a time, on the processors of the caller."""
+    slots, remaining = _native.threads(), len(need)
+    most = _parallelism(need, room)
+    accounting = threading.Lock()
+
+    def share():
+        return max(1, slots // min(most, remaining))
+
+    def run(job):
+        nonlocal remaining
+        with _native.team(share if device else lambda: slots, share):
+            fit(job)
+        with accounting:
+            remaining -= 1
+
+    _side_by_side(run, need, room)
 
 
 class _ComponentRows:
@@ -665,11 +790,11 @@ class Fissure:
             self.labels_ = np.zeros(n, dtype=np.int32)
             return self
 
-        eigenvalues = x.span()
+        dimension = len(x.span())
         if x.store is not None and not x.external:
             x.store.close()
             x.store = None
-        graph, self._k_ref, self._rho_ref, self._tau2_ref = contacts(sites, count, len(eigenvalues), spread)
+        graph, self._k_ref, self._rho_ref, self._tau2_ref = contacts(sites, count, dimension, spread)
         n_cc, cc = graph.components()
         if n_cc > 1:
             # Exact direct-sum decomposition of a disconnected reversible
@@ -684,22 +809,14 @@ class Fissure:
                 del owner
                 return self._fit_components(array, index, members, component, paged)
 
-        pilot = graph.propose()
-        proposal = graph.refine(pilot)
+        proposal, z, tested, merges, links, volume, reach = _pass(x, owner, count, graph)
+        if len(volume) > 1:
+            parts, more = _settle(array, index, self._device_resolved_ == "cuda", x, owner, count, graph, z)
+            tested += more
+            touching = graph.quotient(name(parts, len(z)))[:2]
+            z, proposal, merges = assemble(parts, *level(parts, *touching, reach), len(z))
+            links, volume = dense(graph.quotient(z))
         candidates = int(proposal.max()) + 1
-        try:
-            z, tested, merges, links, volume = coarsen(x, eigenvalues, owner, count, proposal, graph, pilot=pilot)
-        finally:
-            if x.blocks is not None:
-                x.blocks.close()
-            if x.store is not None:
-                x.store.close()
-            if x.projection is not None:
-                x.projection.close()
-            # Blocks point back at their rows. Break the cycle before the
-            # next component needs this space for its input.
-            x._held.clear()
-            x._charts.clear()
         del graph, x
         z, tree, mass, centres, scores = _hierarchy(z, sites, count, links, volume)
         self._report(n, candidates, tested, z, tree, mass, centres, scores)
@@ -832,35 +949,17 @@ class Fissure:
         sizes = np.diff(start)
         need = _memory(np.minimum(sizes, CAPACITY), d)
         room = _memory(CAPACITY, d) + _memory(CAPACITY, 1) + _TILE
-        slots = _native.threads()
         if paged:
             # Each spilled child opens RowPages/BlockStore I/O windows (~3 * RowStore.capacity).
             need = need + np.where(sizes * (array.itemsize * d) > _native.RowStore.capacity, 3 * _native.RowStore.capacity, 0)
         if self._device_resolved_ == "cuda":
             need = need + sizes * (48 + (array.itemsize * d if paged else 0))
-            room = max(room, slots * 16 * _TILE)
+            room = max(room, _native.threads() * 16 * _TILE)
         if paged:
             # Respect host/cgroup memory ceiling so concurrent paged children never exceed 50% of free RAM.
             avail = _available_memory()
             if avail is not None:
                 room = min(room, max(int(need.min()), avail // 2))
-        # No schedule can be fitting more jobs than the smallest ones
-        # whose combined request fits. A worker itself is a caller.
-        most = _parallelism(need, room)
-        remaining = n_cc
-        accounting = threading.Lock()
-
-        def available():
-            # Host work can use idle helpers from the one process-wide
-            # pool. A device team also needs space for its own streams.
-            return slots if self._device_resolved_ == "cpu" else slots // min(most, remaining)
-
-        def run(c):
-            nonlocal remaining
-            with _native.team(available):
-                fit(c)
-            with accounting:
-                remaining -= 1
 
         # The stable, packed route costs one source read, one stage write,
         # and one stage read. When the sum of the component spans is shorter
@@ -874,7 +973,7 @@ class Fissure:
                 _native.call("fissure_stage", _native.Source(array).ref, start, item, n_cc, staged.fileno())
                 if members.file is not None:
                     _native.retire_index(item)
-            _side_by_side(run, need, room)
+            _fit_together(fit, need, room, self._device_resolved_ == "cuda")
         leaf_maps, tree, mass, centres_raw, scores, cand_maps, cand_joins, cand_margins, cand_raw = _compose_components(
             children, self._origin_, self._scale_, self._mean_
         )

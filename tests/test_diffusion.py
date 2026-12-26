@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from fissure._stats import _background, _contour_areas, _interface, _voltage
+from fissure._stats import _contour_areas, _interface, _mouth, _pair, _passage, _voltage
 
 
 def test_series_resistance_below_precision_of_a_vertex_degree():
@@ -45,38 +45,39 @@ def test_voltage_and_contours_match_grounded_dense_solution(count, left):
     cut = variation[:left, left:].sum()
     mass = density[:left].sum() * density[left:].sum() / density.sum()
     order = np.argsort(u)
-    best, total = cut, 0.0
+    best, total, swept, spent = cut, 0.0, 0.0, 0.0
     for j in range(1, count):
         before, after = order[:j], order[j:]
         flow = -current[before].sum()
+        width = u[order[j]] - u[order[j - 1]]
         level_mass = density[before].sum() * density[after].sum() / density.sum()
-        total += (u[order[j]] - u[order[j - 1]]) * flow**2
+        area = variation[np.ix_(before, after)].sum()
+        total += width * flow**2
+        swept += area * abs(flow) * width
+        spent += abs(flow) * width
         if flow:
-            area = variation[np.ix_(before, after)].sum()
             best = min(best, area * level_mass / (flow**4 * mass))
-    actual = _interface(csr_matrix(variation), voltage, current, density, mass, 1 + excess, cut)
-    assert actual == pytest.approx(best * resistance / total, rel=1e-7)
+    thinnest, mean, share = _interface(csr_matrix(variation), voltage, current, density, mass, 1 + excess, cut)
+    assert thinnest == pytest.approx(best, rel=1e-7)
+    assert mean == pytest.approx(swept / spent, rel=1e-7)
+    assert share == pytest.approx(total / resistance, rel=1e-7)
 
 
-def test_quotient_noise_matches_dense_stationary_contrasts():
-    """Law V _background produces finite positive variance, rank, and table noise."""
-    from fissure._graph import graph
-    from fissure._propose import contract, propose
-    from fissure._support import Rows, quadrature
+def test_passage_weighs_a_gap_by_the_rows_that_cross_it():
+    def width(thinnest, mean, rows, share=1.0, total=1000.0):
+        # `rows` observations carry equal contacts on either side.
+        passed = [np.ones(2 * rows), np.ones(2 * rows)]
+        return _passage(thinnest, mean, share, passed, [np.ones(2 * rows)] * 2, total)
 
-    rng = np.random.default_rng(91)
-    X = np.vstack([
-        rng.standard_normal((120, 6)) * 0.5,
-        rng.standard_normal((120, 6)) * 0.5 + np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-        rng.standard_normal((120, 6)) * 0.5 + np.array([0.0, 4.0, 0.0, 0.0, 0.0, 0.0]),
-    ]).astype(np.float32)
-    xr = Rows(X)
-    sites, owner, count = quadrature(xr, "cpu")
-    ev = xr.span()
-    w, _, _, _, _, state = graph(sites, count, "cpu", len(ev), return_state=True)
-    z = propose(w, state)
-    q0 = contract(w, z)
-    v0 = np.asarray(q0.sum(axis=1)).ravel()
-    parts, bg = _background(xr, ev, z, owner, q0, v0, w, state=state)
-    assert len(parts) == int(z.max()) + 1
-    assert isinstance(bg.local_model, dict) and bg.local_model['km'] >= 1 and bg.variance > 0.0 and bg.rank > 0.0
+    # No passage is narrower than its thinnest contour, however few rows cross.
+    assert width(2.0, 1.0, 3) == 2.0 and width(2.0, 1.0, 1000) == 2.0
+    # A contour that carries half of the current speaks for a passage twice as wide.
+    assert width(0.5, 0.9, 1000, share=0.5) == 0.9
+    assert width(0.0, 1.0, 5) == 0.0
+    # A gap of one half is chance for a few rows and certain for many.
+    widths = [width(0.5, 1.0, m) for m in (2, 10, 30, 100, 1000)]
+    assert widths[0] > 0.95 and widths[-1] == pytest.approx(0.5) and np.all(np.diff(widths) <= 0.0)
+    # The geometric mean under the odds of a Poisson count, term by term.
+    m, u = 30, 2.0
+    doubt = 1000.0 / (m * u) * np.exp(-m * (u - 1.0 - np.log(u)))
+    assert width(0.5, 1.0, m) == pytest.approx(np.exp(np.log(0.5) / (1.0 + doubt)), rel=1e-12)
