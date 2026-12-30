@@ -12,7 +12,9 @@ from . import _BACKEND, Fissure
 from ._pbx import (
     _PBX_PCA_DIM_THRESHOLD,
     check_pbx_latent_compatibility,
+    _is_backed_matrix,
     fit_pbx_counts_pca,
+    fit_streamed_counts_pca,
     is_pbx_source,
     read_pbx,
     read_pbx_identity,
@@ -39,12 +41,17 @@ def _representation(adata: Any, use_rep: Optional[str]) -> dict:
     if rep is None:
         obsm = getattr(adata, "obsm", {})
         uns = getattr(adata, "uns", {})
-        if n_pcs != 0 and "X_pca" in obsm:
-            rep = "X_pca"
-        elif "X_latent" in obsm and ("pbx" in uns or "panbiota" in uns):
-            rep = "X_latent"
-        else:
-            rep = "X"
+        for cand in ("X_ventris", "X_scVI", "X_pca_harmony", "X_meniscus", "X_integrated"):
+            if cand in obsm:
+                rep = cand
+                break
+        if rep is None:
+            if n_pcs != 0 and "X_pca" in obsm:
+                rep = "X_pca"
+            elif "X_latent" in obsm and ("pbx" in uns or "panbiota" in uns):
+                rep = "X_latent"
+            else:
+                rep = "X"
     source = {"use_rep": rep}
     if rep != "X" and n_pcs is not None:
         source["n_pcs"] = int(n_pcs)
@@ -269,12 +276,146 @@ def _depth_association(model: Fissure, lib: np.ndarray, source: str) -> dict:
     }
 
 
+def _is_backed_readonly(adata: Any) -> bool:
+    if is_pbx_source(adata) or not getattr(adata, "isbacked", False):
+        return False
+    fobj = getattr(adata, "file", None)
+    mode = getattr(fobj, "_filemode", None) or getattr(fobj, "mode", None) or ""
+    return str(mode).lower() == "r"
+
+
+def _guard_backed_readonly(adata: Any, copy: bool, *, matrix: Any = None, force: bool = False) -> None:
+    if copy or not _is_backed_readonly(adata):
+        return
+    from scipy import sparse as _sp
+    needs_guard = force or (matrix is not None and not isinstance(matrix, np.ndarray) and not _sp.issparse(matrix))
+    if needs_guard:
+        raise ValueError(
+            "Cannot modify or fit a backed='r' AnnData without an in-memory representation; "
+            "pass copy=True or reopen with backed='r+'."
+        )
+
+
+def _linkage_cut_codes(codes: np.ndarray, linkage: np.ndarray, n_clusters: int, k_leaf: int) -> np.ndarray:
+    """Slice a coarser cut 1 <= n_clusters <= k_leaf directly from stored linkage matrix."""
+    k_req = int(n_clusters)
+    if k_req < 1 or k_req > k_leaf:
+        raise ValueError(f"n_clusters must be between 1 and {k_leaf}, got {k_req}.")
+    if k_req == k_leaf:
+        return np.asarray(codes, dtype=np.int32).copy()
+    n_merges = k_leaf - k_req
+    parent = list(range(k_leaf + len(linkage)))
+    def find(u: int) -> int:
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+    for step in range(min(n_merges, len(linkage))):
+        u = int(linkage[step, 0])
+        v = int(linkage[step, 1])
+        new_id = k_leaf + step
+        parent[find(u)] = new_id
+        parent[find(v)] = new_id
+    roots = [find(i) for i in range(k_leaf)]
+    uniq = {}
+    leaf_map = np.empty(k_leaf, dtype=np.int32)
+    for i, r in enumerate(roots):
+        if r not in uniq:
+            uniq[r] = len(uniq)
+        leaf_map[i] = uniq[r]
+    return leaf_map[np.asarray(codes, dtype=np.int32)]
+
+
+def cut(
+    adata: Any,
+    n_clusters: int,
+    *,
+    key: str = "fissure",
+    key_added: Optional[str] = None,
+    copy: bool = False,
+) -> Optional[Any]:
+    """Slice a coarser hierarchy level directly from ``adata.uns[key]['linkage']`` without refitting."""
+    target = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
+    if key not in target.obs or key not in target.uns:
+        raise KeyError(f"FISSURE results for key {key!r} not found in adata.obs/adata.uns.")
+    meta = target.uns[key]
+    if "restrict_to_key" in meta.get("params", {}):
+        raise ValueError(f"tl.cut() requires a full-atlas hierarchy, not a restrict_to subclustering ({key!r}).")
+    linkage = np.asarray(meta["linkage"], dtype=np.float64)
+    k_leaf = int(meta["n_clusters"])
+    obs_col = target.obs[key]
+    if hasattr(obs_col, "cat"):
+        codes = np.asarray(obs_col.cat.codes, dtype=np.int32)
+    else:
+        codes = np.asarray([int(x) for x in obs_col], dtype=np.int32)
+    if (codes < 0).any() or int(codes.max(initial=-1)) >= k_leaf:
+        raise ValueError(f"obs[{key!r}] labels are not integer cluster codes in 0..{k_leaf - 1}.")
+    cut_codes = _linkage_cut_codes(codes, linkage, n_clusters, k_leaf)
+    out_key = key_added or f"{key}_{int(n_clusters)}"
+    target.obs[out_key] = _categorical(cut_codes, int(n_clusters))
+    return target if copy else None
+
+
+def dendrogram(
+    adata: Any,
+    *,
+    key: str = "fissure",
+    key_added: Optional[str] = None,
+    copy: bool = False,
+) -> Optional[Any]:
+    """Export FISSURE's stored linkage into Scanpy's ``uns['dendrogram_<key>']`` schema."""
+    target = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
+    if key not in target.uns or "linkage" not in target.uns[key]:
+        raise KeyError(f"FISSURE linkage for key {key!r} not found in adata.uns.")
+    from scipy.cluster.hierarchy import dendrogram as _scipy_dendrogram
+
+    meta = target.uns[key]
+    if "restrict_to_key" in meta.get("params", {}):
+        raise ValueError(f"tl.dendrogram() requires a full-atlas hierarchy, not a restrict_to subclustering ({key!r}).")
+    Z = np.asarray(meta["linkage"], dtype=np.float64)
+    k_leaf = int(meta["n_clusters"])
+    cats = [str(i) for i in range(k_leaf)]
+    if k_leaf <= 1 or len(Z) == 0:
+        idx_order = list(range(k_leaf))
+        dinfo = {"icoord": [], "dcoord": [], "ivl": cats, "leaves": idx_order}
+    else:
+        Z_sc = Z.copy()
+        leaf_cnt = {i: 1.0 for i in range(k_leaf)}
+        for step in range(len(Z_sc)):
+            u, v = int(Z_sc[step, 0]), int(Z_sc[step, 1])
+            c_new = leaf_cnt.get(u, 1.0) + leaf_cnt.get(v, 1.0)
+            leaf_cnt[k_leaf + step] = c_new
+            Z_sc[step, 3] = c_new
+            if step > 0 and Z_sc[step, 2] < Z_sc[step - 1, 2]:
+                Z_sc[step, 2] = Z_sc[step - 1, 2]
+        dinfo = _scipy_dendrogram(Z_sc, labels=cats, no_plot=True)
+        idx_order = [int(i) for i in dinfo["leaves"]]
+    out_key = key_added or f"dendrogram_{key}"
+    target.uns[out_key] = {
+        "linkage": Z,
+        "groupby": [key],
+        "categories_ordered": [cats[i] for i in idx_order],
+        "categories_idx_ordered": np.asarray(idx_order, dtype=np.int32),
+        "dendrogram_info": {
+            "icoord": np.asarray(dinfo["icoord"], dtype=np.float64),
+            "dcoord": np.asarray(dinfo["dcoord"], dtype=np.float64),
+            "ivl": np.asarray(dinfo["ivl"], dtype=str),
+            "leaves": np.asarray(idx_order, dtype=np.int32),
+        },
+    }
+    return target if copy else None
+
+
 def fissure(
     adata: Any,
     *,
     use_rep: Optional[str] = None,
+    obsp: Optional[str] = None,
+    adjacency: Optional[Any] = None,
+    restrict_to: Optional[tuple] = None,
     key_added: str = "fissure",
     device: str = "auto",
+    n_threads: Optional[int] = None,
     copy: bool = False,
 ) -> Optional[Any]:
     """
@@ -290,6 +431,11 @@ def fissure(
       - ``adata.uns[key_added]``: dict containing ``params``, ``n_clusters``, ``linkage``, ``stats``,
         compact frozen reference arrays, and (when ``n_candidates > n_clusters``) the site-level sub-canonical merge tree needed for ``fissure.tl.predict()`` after ``write_h5ad()``.
     """
+    if obsp is not None and adjacency is not None:
+        raise ValueError("Pass at most one of 'obsp' or 'adjacency'.")
+    if (obsp is not None or adjacency is not None) and use_rep is not None:
+        raise ValueError("Cannot combine 'use_rep' with 'obsp' or 'adjacency'.")
+    _guard_backed_readonly(adata, copy)
     from_pbx = is_pbx_source(adata)
     pbx_ref_spec = None
     if from_pbx:
@@ -346,8 +492,98 @@ def fissure(
                 if impute_raw is not None:
                     pbx_ref_spec["impute_mean"] = impute_raw
     else:
-        target = adata.copy() if copy else adata
+        if copy and getattr(adata, "isbacked", False) and obsp is None and adjacency is None and restrict_to is None:
+            src_pre = _representation(adata, use_rep)
+            if src_pre.get("use_rep") == "X" and getattr(adata, "n_vars", 0) > _PBX_PCA_DIM_THRESHOLD and getattr(adata, "n_obs", 0) > 2:
+                import anndata as _ad
+                g_names = list(adata.var["gene_name"].astype(str)) if "gene_name" in adata.var else [str(v) for v in adata.var_names]
+                g_ids = [str(v) for v in adata.var_names]
+                Z_stream, _ = fit_streamed_counts_pca(adata.X, g_names, g_ids)
+                obsm_light = {k: np.asarray(adata.obsm[k]) for k in adata.obsm.keys()}
+                obsm_light["X_pca"] = Z_stream
+                target = _ad.AnnData(obs=adata.obs.copy(), var=adata.var.copy(), obsm=obsm_light)
+                use_rep = "X_pca"
+            else:
+                target = adata.to_memory()
+        else:
+            target = (adata.to_memory() if getattr(adata, "isbacked", False) else adata.copy()) if copy else adata
+        if restrict_to is not None:
+            if not isinstance(restrict_to, (tuple, list)) or len(restrict_to) != 2:
+                raise ValueError("restrict_to must be a (obs_key, categories) 2-tuple.")
+            r_key, r_cats = restrict_to
+            if r_key not in target.obs:
+                raise KeyError(f"restrict_to column {r_key!r} not found in adata.obs.")
+            cat_set = {str(c) for c in ([r_cats] if isinstance(r_cats, str) else r_cats)}
+            base_str = target.obs[r_key].astype(str).to_numpy()
+            mask = np.asarray([s in cat_set for s in base_str], dtype=bool)
+            if not np.any(mask):
+                raise ValueError(f"restrict_to={restrict_to!r} matched 0 observations.")
+            sub_idx = np.flatnonzero(mask)
+            if obsp is not None or adjacency is not None:
+                A_full = target.obsp[obsp] if obsp is not None else adjacency
+                A_sub = A_full[sub_idx][:, sub_idx]
+                sub_model = Fissure(device=device, n_threads=n_threads).fit_graph(A_sub)
+                src_params = {"obsp": str(obsp)} if obsp is not None else {"adjacency": "custom"}
+            else:
+                sub_adata = target[mask].copy()
+                src_sub = _representation(sub_adata, use_rep)
+                if use_rep is None and src_sub.get("use_rep") == "X" and getattr(sub_adata, "n_vars", 0) > _PBX_PCA_DIM_THRESHOLD and getattr(sub_adata, "n_obs", 0) > 2:
+                    g_names = [str(v) for v in sub_adata.var_names]
+                    X_sub, _ = fit_pbx_counts_pca(sub_adata.X, g_names, g_names)
+                else:
+                    X_sub = _extract_matrix(sub_adata, src_sub)
+                sub_model = Fissure(device=device, n_threads=n_threads).fit(X_sub)
+                src_params = src_sub
+            out_labels = base_str.copy()
+            for pos, lab in zip(sub_idx, sub_model.labels_):
+                out_labels[pos] = f"{base_str[pos]},{int(lab)}"
+            try:
+                import pandas as pd
+                cats_ordered = sorted(set(out_labels.tolist()))
+                target.obs[key_added] = pd.Categorical(out_labels, categories=cats_ordered)
+            except ImportError:
+                target.obs[key_added] = out_labels
+            target.uns[key_added] = {
+                "n_clusters": int(len(set(out_labels.tolist()))),
+                "sub_n_clusters": int(sub_model.n_clusters_),
+                "linkage": np.asarray(sub_model.linkage_, dtype=np.float64),
+                "stats": {str(k): int(v) for k, v in sub_model.stats_.items()},
+                "params": {
+                    "device": str(device),
+                    "restrict_to_key": str(r_key),
+                    "restrict_to_categories": np.asarray(sorted(cat_set), dtype=str),
+                    **src_params,
+                },
+            }
+            return target if copy else None
+
+        if obsp is not None or adjacency is not None:
+            if obsp is not None and obsp not in getattr(target, "obsp", {}):
+                raise KeyError(f"Graph key {obsp!r} not found in adata.obsp.")
+            A = target.obsp[obsp] if obsp is not None else adjacency
+            if getattr(A, "shape", (0, 0))[0] != target.n_obs:
+                raise ValueError(f"Adjacency shape {getattr(A, 'shape', None)} does not match adata.n_obs={target.n_obs}.")
+            model = Fissure(device=device, n_threads=n_threads).fit_graph(A)
+            target.obs[key_added] = _categorical(model.labels_, model.n_clusters_)
+            target.uns[key_added] = {
+                "n_clusters": int(model.n_clusters_),
+                "linkage": np.asarray(model.linkage_, dtype=np.float64),
+                "stats": {str(k): int(v) for k, v in model.stats_.items()},
+                "params": {"device": str(device), **({"obsp": str(obsp)} if obsp is not None else {"adjacency": "custom"})},
+            }
+            return target if copy else None
+
         source = _representation(target, use_rep)
+        _n_obs = getattr(target, "n_obs", target.X.shape[0] if getattr(target, "X", None) is not None else 0)
+        _n_vars = getattr(target, "n_vars", target.X.shape[1] if getattr(target, "X", None) is not None else 0)
+        if use_rep is None and source.get("use_rep") == "X":
+            _guard_backed_readonly(target, copy, matrix=target.X)
+        if use_rep is None and source.get("use_rep") == "X" and _n_vars > _PBX_PCA_DIM_THRESHOLD and _n_obs > 2:
+            g_names = list(target.var["gene_name"].astype(str)) if "gene_name" in target.var else [str(v) for v in target.var_names]
+            g_ids = [str(v) for v in target.var_names]
+            Z_pca, _ = fit_pbx_counts_pca(target.X, g_names, g_ids)
+            target.obsm["X_pca"] = Z_pca
+            source = {"use_rep": "X_pca"}
         pbx_uns = target.uns.get("pbx") if isinstance(target.uns, dict) else None
         if isinstance(pbx_uns, dict) and pbx_uns.get("file_id") and source["use_rep"] == "X_latent":
             pbx_ref_spec = {
@@ -357,7 +593,9 @@ def fissure(
                 "n_features": int(target.obsm["X_latent"].shape[1]),
             }
     X = _extract_matrix(target, source)
-    model = Fissure(device=device).fit(X)
+    _guard_backed_readonly(target, copy, matrix=X)
+    model = Fissure(device=device, n_threads=n_threads).fit(X)
+    x_in_dtype = np.float32 if getattr(X, "dtype", np.float64) == np.float32 else np.float64
 
     target.obs[key_added] = _categorical(model.labels_, model.n_clusters_)
 
@@ -374,7 +612,7 @@ def fissure(
             "tau2_ref": np.asarray(m._tau2_ref, dtype=np.float64),
             "k_ref": int(m._k_ref),
             "is_megascale": bool(m._is_megascale),
-            "X_ref": np.asarray(m._X_ref, dtype=np.float64),
+            "X_ref": np.asarray(m._X_ref, dtype=x_in_dtype),
             "counts_ref": m._counts_ref,
         }
         if m._candidate_joins is not None and len(m._candidate_joins):
@@ -472,6 +710,8 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     if not (hasattr(ref, "uns") and key_ref in ref.uns):
         raise ValueError("`ref` must be a fitted Fissure instance or an AnnData fitted with fissure.tl.fissure.")
     meta = ref.uns[key_ref]
+    if "mean_ref" not in meta:
+        raise ValueError(f"adata.uns[{key_ref!r}] lacks feature reference coordinates (fitted via graph or restrict_to); tl.predict() requires a full feature-space fit.")
     model = Fissure(device=device)
     model._device_resolved_ = resolve_device(device)
     model.n_clusters_ = int(meta["n_clusters"])

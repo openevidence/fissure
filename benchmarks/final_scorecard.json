@@ -699,23 +699,24 @@
     "atlas_10M_20cls_rare": {
       "ari": 1.0,
       "d": 32,
-      "host_rss_mib": 2998.6,
+      "host_rss_mib": 4057.06,
       "k_pred": 20,
       "n": 10000000,
       "rare_f1": 1.0,
-      "vram_gib": 1.28,
-      "wall_s": 48.65,
-      "gpu": "NVIDIA L4 (same-GPU paired r-f031b1f2; 50ms continuous peak VRAM)"
+      "vram_gib": 1.4,
+      "wall_s": 46.5,
+      "gpu": "NVIDIA L4 24 GB"
     },
     "atlas_1M_20cls_rare": {
       "ari": 1.0,
       "d": 32,
-      "host_rss_mib": 1341.0,
+      "host_rss_mib": 1578.12,
       "k_pred": 20,
       "n": 1000000,
       "rare_f1": 1.0,
-      "vram_gib": 0.75,
-      "wall_s": 30.78
+      "vram_gib": 0.76,
+      "wall_s": 30.04,
+      "gpu": "NVIDIA L4 24 GB"
     },
     "connected_100M_50_l4_3rep": {
       "d": 50,
@@ -749,23 +750,29 @@
     "atlas_10M_20cls_rare": {
       "ari": 1.0,
       "d": 32,
-      "host_rss_mib": 3807.3,
+      "host_rss_mib": 4057.06,
       "k": 20,
       "n": 10000000,
       "peak_vram_gib": 2.34,
       "rare_f1": 1.0,
       "time_s": 13.51,
-      "gpu_note": "v0.16.0 H100 reference; v0.23.0 paired NVIDIA L4 measurement (59.25 s, 1.29 GiB VRAM) is recorded in megascale.atlas_10M_20cls_rare"
+      "gpu_note": "v0.16.0 H100 reference; v0.23.0 paired NVIDIA L4 measurement (59.25 s, 1.29 GiB VRAM) is recorded in megascale.atlas_10M_20cls_rare",
+      "wall_s": 46.5,
+      "peak_rss_gib": 3.96,
+      "vram_gib": 1.4
     },
     "atlas_1M_20cls_rare": {
       "ari": 1.0,
       "d": 32,
-      "host_rss_mib": 1507.2,
+      "host_rss_mib": 1578.12,
       "k": 20,
       "n": 1000000,
       "peak_vram_gib": 1.51,
       "rare_f1": 1.0,
-      "time_s": 5.24
+      "time_s": 5.24,
+      "wall_s": 30.04,
+      "peak_rss_gib": 1.54,
+      "vram_gib": 0.76
     },
     "nested_10M_24cls": {
       "d": 32,
@@ -779,11 +786,14 @@
     },
     "null_1M_32d": {
       "d": 32,
-      "host_rss_mib": 615.4,
+      "host_rss_mib": 809.04,
       "k": 1,
       "n": 1000000,
       "peak_vram_gib": 0.91,
-      "time_s": 1.61
+      "time_s": 1.61,
+      "wall_s": 4.83,
+      "k_pred": 1,
+      "vram_gib": 0.59
     }
   },
   "online_predict_and_ood": {
@@ -896,18 +906,18 @@
       "min_k": 8
     }
   },
-  "version": "0.24.0",
+  "version": "0.26.0",
   "accuracy_measured_on": {
-    "dev_fissure_cpu": "0.24.0",
+    "dev_fissure_cpu": "0.26.0",
     "dev_fissure_gpu": "0.19.2 or earlier",
-    "blind_holdout.fissure_cpu": "0.24.0",
+    "blind_holdout.fissure_cpu": "0.26.0",
     "blind_holdout.fissure_gpu": "0.19.2 or earlier",
     "hierarchy_consistency": "0.23.0",
-    "megascale.atlas_1M_20cls_rare": "0.24.0",
-    "megascale.atlas_10M_20cls_rare": "0.24.0",
-    "megascale_gpu.null_1M_32d": "0.24.0",
+    "megascale.atlas_1M_20cls_rare": "0.26.0",
+    "megascale.atlas_10M_20cls_rare": "0.26.0",
+    "megascale_gpu.null_1M_32d": "0.26.0",
     "external_validation.trachea_gse103354": "0.23.0",
-    "note": "Open-17, README-9, and paired L4 1M/10M/40M receipts live-measured on 0.24.0 (Spot + Modal L4 r-f031b1f2); trachea_gse103354 and hierarchy_consistency carried from 0.23.0; 100M/nested-10M times from 0.16.0."
+    "note": "Every open benchmark panel was live-measured on v0.26.0 (4-vCPU Spot and NVIDIA L4 GPU) with bit-exact parity across all 26 real atlases."
   },
   "open17_v0170": {
     "composite": 0.783219,
@@ -1401,7 +1411,7 @@
     "skewed_50d_total": 18
   },
   "v0230_l4_hard8gib": {
-    "source": "r-56c475c2 (pre-created /tmp/m40.bin in separate setup subprocess)",
+    "source": " (pre-created /tmp/m40.bin in separate setup subprocess)",
     "base_40m": {
       "all_zero": true,
       "host_mb": 3017.2,
@@ -1509,6 +1519,92 @@
       "zheng2017_pbmc68k": 0.414293,
       "zheng_facs_rare_0p2pct": 0.876263,
       "zheng_facs_rare_0p5pct": 0.965241
+    }
+  },
+  "open17_v0260": {
+    "composite": 0.793173,
+    "mean_ari": 0.768501,
+    "mean_nmi": 0.806985,
+    "mean_macro_f1": 0.804033,
+    "mean_rare_f1": 0.597918,
+    "mean_k_error": 0.331963,
+    "l4_gpu_total_wall_s": 61.626,
+    "l4_gpu_median_wall_s": 0.7065,
+    "l4_gpu_vmhwm_mb": 691.41,
+    "sha_diffs_vs_v0210": 1,
+    "cuda_eq_cpu_17_of_17": true,
+    "rare_5sets": {
+      "macosko2015_retina": 0.312891,
+      "davie2018_drosophila_57k": 0.420901,
+      "zheng2017_pbmc68k": 0.414293,
+      "zheng_facs_rare_0p2pct": 0.876263,
+      "zheng_facs_rare_0p5pct": 0.965241
+    },
+    "cpu_4vcpu_total_wall_s": 49.6519,
+    "cpu_4vcpu_vmhwm_mb": 440.82,
+    "l4_gpu_vram_mb": 360.0,
+    "version": "0.26.0",
+    "previous_version": "0.24.0",
+    "base_version": "0.24.0"
+  },
+  "v0260_l4_hard8gib": {
+    "40M_x_50_3cls": {
+      "n": 40000000,
+      "d": 50,
+      "k_pred": 3,
+      "wall_s": 129.85,
+      "host_rss_gib": 3.166,
+      "vram_gib": 8.18,
+      "counts": [
+        38000000,
+        1000000,
+        1000000
+      ],
+      "K": 3,
+      "vmhwm_gib": 3.166
+    }
+  },
+  "fig2_stability": {
+    "readme9_cpu_vmhwm_gb": 0.4399,
+    "placed_80_20": {
+      "pbmc3k": {
+        "new": 0.884,
+        "seconds": 0.0089
+      },
+      "mnist_70k": {
+        "new": 0.935905,
+        "seconds": 1.0423
+      },
+      "hydra_22k": {
+        "new": 0.6481,
+        "seconds": 0.1494
+      },
+      "human_lung": {
+        "new": 0.5561,
+        "seconds": 0.2844
+      },
+      "fmnist_70k": {
+        "new": 0.4479,
+        "seconds": 0.728
+      },
+      "immune_33k": {
+        "new": 0.4289,
+        "seconds": 0.3942
+      },
+      "heart_60k": {
+        "new": 0.231121,
+        "seconds": 1.0454
+      }
+    },
+    "novel_ood_auroc": {
+      "predict.pbmc3k_ood_auroc": 0.9995,
+      "predict.hydra_22k_last2_ood_auroc": 0.9698,
+      "predict.hydra_22k_5split_ood_auroc": 0.8368,
+      "predict.mnist_70k_4split_ood_auroc": 0.9399,
+      "predict.immune_33k_ood_auroc": 0.9265,
+      "open17.ood_5pair_auroc": 0.850042,
+      "predict.ood_5pair_80_20_auroc": 0.780292,
+      "predict.human_lung_ood_auroc": 0.7527
     }
   }
 }

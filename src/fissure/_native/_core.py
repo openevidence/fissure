@@ -7,6 +7,7 @@ import heapq
 import math
 import operator
 import os
+from pathlib import Path
 import threading
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -17,6 +18,8 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .. import _view
+from .._graph_embed import fit_graph_with_fissure
+from .._io import load_model, save_model
 from .._pbx import is_pbx_source, load_pbx_matrix, load_pbx_matrix_with_ref
 from .._parts import assemble, elsewhere, moved, names
 from . import _native
@@ -809,8 +812,9 @@ class Fissure:
     still require space proportional to the number of observations.
     """
 
-    def __init__(self, device: str = "auto") -> None:
+    def __init__(self, device: str = "auto", n_threads: Optional[int] = None) -> None:
         self.device = device
+        self.n_threads = _native.validate_n_threads(n_threads)
         self.labels_ = None
         self.n_clusters_ = 0
         self.linkage_ = None
@@ -843,6 +847,10 @@ class Fissure:
 
     def fit(self, X: np.ndarray) -> "Fissure":
         """Fit on a finite, non-empty observations-by-features matrix or `.pbx` source."""
+        with _native.thread_scope(self.n_threads):
+            return self._fit_public(X)
+
+    def _fit_public(self, X: np.ndarray) -> "Fissure":
         pbx_ref = None
         if is_pbx_source(X):
             X, pbx_ref = load_pbx_matrix_with_ref(X)
@@ -851,7 +859,7 @@ class Fissure:
             raise ValueError(f"X must be a non-empty 2D array, got shape {array.shape}.")
         # Fit a fresh model and adopt it whole: a refit that fails leaves the
         # previous one untouched.
-        model = Fissure(self.device)
+        model = Fissure(self.device, n_threads=self.n_threads)
         model._device_resolved_ = resolve_device(self.device)
         if array.shape[1] == 0:
             warnings.warn(
@@ -876,7 +884,7 @@ class Fissure:
                 # Drop all partial fits (including the exception traceback)
                 # before restarting with the ordinary matrix reader.
                 warnings.warn("Insufficient temporary space; retrying with the full matrix in host memory.", RuntimeWarning, stacklevel=2)
-                model = Fissure(self.device)
+                model = Fissure(self.device, n_threads=self.n_threads)
                 model._device_resolved_ = backend
                 model._fit(array, None, pages=False)
         model._pbx_ref = pbx_ref
@@ -1143,6 +1151,44 @@ class Fissure:
         m = self.n_clusters_ + len(self._candidate_joins)
         return _collapse(m, self._candidate_joins[:max(0, m - requested)])
 
+    def fit_graph(self, adjacency) -> "Fissure":
+        """Cluster a precomputed sparse or dense non-negative adjacency/connectivities graph."""
+        with _native.thread_scope(self.n_threads):
+            labels, n_clusters, linkage, stats = fit_graph_with_fissure(
+                Fissure, adjacency, device=self.device, n_threads=self.n_threads
+            )
+        self.labels_ = labels
+        self.n_clusters_ = n_clusters
+        self.linkage_ = linkage
+        self.stats_ = stats
+        self._graph_only = True
+        self._sites = None
+        self._digest = None
+        self._labels_ref = None
+        self._counts_ref = None
+        self._rho_ref = None
+        self._tau2_ref = None
+        self._k_ref = 0
+        self._origin_ = None
+        self._mean_ = None
+        self._pbx_ref = None
+        self._part_cache = {}
+        self._candidate_labels = None
+        self._candidate_labels_ref = None
+        self._candidate_joins = None
+        self._children = None
+        self._cc_labels_ref = None
+        return self
+
+    def save(self, path) -> Path:
+        """Save this fitted model to a pickle-free `.npz` archive."""
+        return save_model(self, path)
+
+    @classmethod
+    def load(cls, path, *, device: Optional[str] = None, n_threads: Optional[int] = None) -> "Fissure":
+        """Load a fitted model saved with `Fissure.save()` without pickle."""
+        return load_model(cls, path, device=device, n_threads=n_threads)
+
     def cut(self, n_clusters: int) -> np.ndarray:
         """Return exactly n_clusters groups, up to ``stats_['n_candidates']``.
 
@@ -1368,6 +1414,8 @@ class Fissure:
         return probs.astype(np.float32), novelty
 
     def _transfer(self, X_new, *, probabilities, labels_ref=None, n_classes=None, fine_map=None, fine_n_classes=None, need_novelty=True):
+        if getattr(self, "_graph_only", False):
+            raise ValueError("predict()/predict_proba() is not available on a model fitted via fit_graph() without feature coordinates.")
         if self._sites is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
         if is_pbx_source(X_new):
@@ -1415,6 +1463,8 @@ class Fissure:
         return pred, conf, novelty
 
     def _transfer_cut(self, X_new: np.ndarray, n_clusters: Optional[int], *, need_novelty: bool = True):
+        if getattr(self, "_graph_only", False):
+            raise ValueError("predict()/predict_proba() is not available on a model fitted via fit_graph() without feature coordinates.")
         if self._sites is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
         if n_clusters is None:
@@ -1440,14 +1490,16 @@ class Fissure:
 
     def predict_proba(self, X_new: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Return normalized leaf votes and relative distance, without refitting."""
-        probs, _, novelty = self._transfer(X_new, probabilities=True, need_novelty=True)
+        with _native.thread_scope(self.n_threads):
+            probs, _, novelty = self._transfer(X_new, probabilities=True, need_novelty=True)
         return probs, novelty
 
     def predict(self, X_new: np.ndarray, n_clusters: Optional[int] = None) -> np.ndarray:
         """Transfer labels, optionally matching the IDs of ``cut(n_clusters)``."""
-        labels, _, _, _ = self._transfer_cut(X_new, n_clusters, need_novelty=False)
+        with _native.thread_scope(self.n_threads):
+            labels, _, _, _ = self._transfer_cut(X_new, n_clusters, need_novelty=False)
         return labels
 
-def fissure(X: np.ndarray, device: str = "auto") -> np.ndarray:
+def fissure(X: np.ndarray, device: str = "auto", n_threads: Optional[int] = None) -> np.ndarray:
     """Fit FISSURE and return flat cluster labels."""
-    return Fissure(device=device).fit_predict(X)
+    return Fissure(device=device, n_threads=n_threads).fit_predict(X)

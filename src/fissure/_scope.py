@@ -15,7 +15,7 @@ import math
 
 import numpy as np
 import scipy.sparse as sp
-from numba import njit
+from ._jit import njit
 from scipy.special import gammaln
 
 from ._knn import compute_knn, compute_knn_dual

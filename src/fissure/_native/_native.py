@@ -122,6 +122,48 @@ def crew():
     return threads() if limit is None else limit()
 
 
+def validate_n_threads(n_threads):
+    """Validate optional positive integer thread count."""
+    if n_threads is None:
+        return None
+    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)):
+        raise ValueError(f"n_threads must be a positive integer or None, got {n_threads!r}.")
+    n = int(n_threads)
+    if n < 1:
+        raise ValueError(f"n_threads must be >= 1, got {n}.")
+    return n
+
+
+@contextmanager
+def thread_scope(n_threads):
+    """Scope thread-local native worker count cleanly for one call without mutating global env vars."""
+    n = validate_n_threads(n_threads)
+    if n is None:
+        yield
+        return
+    prev_slots = getattr(_worker, "slots", None)
+    prev_crew = getattr(_worker, "crew", None)
+    _worker.slots = lambda: n
+    _worker.crew = lambda: n
+    try:
+        yield
+    finally:
+        if prev_slots is None:
+            try:
+                delattr(_worker, "slots")
+            except AttributeError:
+                pass
+        else:
+            _worker.slots = prev_slots
+        if prev_crew is None:
+            try:
+                delattr(_worker, "crew")
+            except AttributeError:
+                pass
+        else:
+            _worker.crew = prev_crew
+
+
 def threads():
     """Threads for the kernels: an explicit request, or every processor at hand."""
     slots = getattr(_worker, "slots", None)

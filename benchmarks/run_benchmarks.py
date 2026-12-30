@@ -136,11 +136,112 @@ def generate_synthetic_suite(seed: int = 42):
     return datasets
 
 
+
+def _rss_mib() -> float:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("VmHWM:"):
+                    return round(int(ln.split()[1]) / 1024.0, 2)
+    except OSError:
+        pass
+    return 0.0
+
+
+def run_real_h5ad_dir(h5ad_dir: Path, device: str = "auto", label_col: str | None = None) -> dict:
+    """Compare FISSURE against installed Leiden/HDBSCAN baselines across real .h5ad atlases."""
+    import anndata as ad
+    from fissure import tl
+
+    files = sorted(h5ad_dir.glob("*.h5ad"))
+    if not files:
+        raise FileNotFoundError(f"No .h5ad files found in {h5ad_dir}")
+    out = {}
+    for fp in files:
+        adata = ad.read_h5ad(fp)
+        rep = next((k for k in ("X_ventris", "X_scVI", "X_pca_harmony", "X_pca") if k in adata.obsm), None)
+        X = np.asarray(adata.obsm[rep] if rep is not None else (adata.X.toarray() if hasattr(adata.X, "toarray") else adata.X), dtype=np.float32)
+        y = None
+        cand_cols = ([label_col] if label_col else []) + ["cell_type", "celltype", "label", "labels", "louvain", "leiden"]
+        for c in cand_cols:
+            if c and c in adata.obs:
+                y = np.asarray(adata.obs[c].astype(str))
+                break
+        rec = {"n_obs": int(adata.n_obs), "n_dim": int(X.shape[1]), "rep": rep or "X", "methods": {}}
+
+        # FISSURE
+        t0 = time.perf_counter()
+        tl.fissure(adata, use_rep=rep, device=device, key_added="fissure")
+        dt = time.perf_counter() - t0
+        lab_f = np.asarray(adata.obs["fissure"].astype(int))
+        f_rec = {"k_pred": int(np.unique(lab_f).size), "time_s": round(dt, 3), "vmhwm_mib": _rss_mib()}
+        if y is not None:
+            f_rec["ari"] = round(float(adjusted_rand_score(y, lab_f)), 4)
+            f_rec["nmi"] = round(float(normalized_mutual_info_score(y, lab_f)), 4)
+            rf = rare_class_f1(y, lab_f)
+            if rf is not None:
+                f_rec["rare_f1"] = round(rf, 4)
+        rec["methods"]["fissure"] = f_rec
+
+        # Optional installed Scanpy + Leiden baseline
+        try:
+            import scanpy as sc  # type: ignore
+            t0 = time.perf_counter()
+            ad_sc = adata.copy()
+            if rep is not None:
+                sc.pp.neighbors(ad_sc, use_rep=rep)
+            else:
+                sc.pp.neighbors(ad_sc)
+            sc.tl.leiden(ad_sc, key_added="leiden_1p0", resolution=1.0)
+            dt_l = time.perf_counter() - t0
+            import pandas as pd
+            lab_l = np.asarray(pd.Categorical(ad_sc.obs["leiden_1p0"]).codes, dtype=np.int32)
+            l_rec = {"k_pred": int(np.unique(lab_l).size), "time_s": round(dt_l, 3), "vmhwm_mib": _rss_mib()}
+            if y is not None:
+                l_rec["ari"] = round(float(adjusted_rand_score(y, lab_l)), 4)
+                l_rec["nmi"] = round(float(normalized_mutual_info_score(y, lab_l)), 4)
+                rf = rare_class_f1(y, lab_l)
+                if rf is not None:
+                    l_rec["rare_f1"] = round(rf, 4)
+            rec["methods"]["leiden_1.0"] = l_rec
+        except Exception as exc:
+            rec["methods"]["leiden_1.0"] = {"skipped": str(exc)}
+
+        # Optional installed HDBSCAN baseline
+        try:
+            import hdbscan  # type: ignore
+            t0 = time.perf_counter()
+            lab_h = hdbscan.HDBSCAN().fit_predict(X)
+            dt_h = time.perf_counter() - t0
+            h_rec = {"k_pred": int(len(set(lab_h) - {-1})), "time_s": round(dt_h, 3), "vmhwm_mib": _rss_mib()}
+            if y is not None:
+                h_rec["ari"] = round(float(adjusted_rand_score(y, lab_h)), 4)
+                h_rec["nmi"] = round(float(normalized_mutual_info_score(y, lab_h)), 4)
+                rf = rare_class_f1(y, lab_h)
+                if rf is not None:
+                    h_rec["rare_f1"] = round(rf, 4)
+            rec["methods"]["hdbscan"] = h_rec
+        except Exception as exc:
+            rec["methods"]["hdbscan"] = {"skipped": str(exc)}
+
+        out[fp.stem] = rec
+        print(f"{fp.stem:28s}: {rec['methods']}")
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run FISSURE standalone synthetic benchmark suite.")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--real", default=None, help="Optional directory of .h5ad atlases for real-data comparison vs Leiden/HDBSCAN.")
+    parser.add_argument("--label-col", default=None, help="Optional adata.obs ground-truth label column for --real mode.")
     parser.add_argument("--out", default=None, help="Optional path to save JSON results.")
     args = parser.parse_args()
+
+    if args.real:
+        results = run_real_h5ad_dir(Path(args.real), device=args.device, label_col=args.label_col)
+        if args.out:
+            Path(args.out).write_text(json.dumps(results, indent=2))
+        return
 
     Fissure(device=args.device).fit(np.random.default_rng(0).standard_normal((300, 10)).astype(np.float32))
 

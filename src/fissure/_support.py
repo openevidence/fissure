@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import njit
+from ._jit import njit
 from scipy import sparse
 
 from ._knn import CAPACITY, INDEX_TYPE, compute_knn, query_knn, voronoi

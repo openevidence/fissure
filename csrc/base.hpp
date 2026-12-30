@@ -196,15 +196,15 @@ class Pool {
       return;
     }
     using Body = std::remove_reference_t<F>;
-    Job job;
-    job.call = [](void* ctx, i64 c, int s) { (*static_cast<Body*>(ctx))(c, s); };
-    job.ctx = const_cast<void*>(static_cast<const void*>(std::addressof(body)));
-    job.chunks = chunks;
-    job.helpers = static_cast<int>(std::min<i64>(threads - 1, chunks - 1));
-    open(job, threads - 1);
+    Slot& job = open(
+        [](void* ctx, i64 c, int s) { (*static_cast<Body*>(ctx))(c, s); },
+        const_cast<void*>(static_cast<const void*>(std::addressof(body))),
+        chunks,
+        static_cast<int>(std::min<i64>(threads - 1, chunks - 1)),
+        threads - 1);
     work(job, 0);
-    close(job);
-    if (job.error) std::rethrow_exception(job.error);
+    std::exception_ptr err = close(job);
+    if (err) std::rethrow_exception(err);
   }
 
   // body(rank, size, barrier) once on the caller and on every idle worker that
@@ -224,20 +224,20 @@ class Pool {
       Barrier* barrier = nullptr;
       std::atomic<int> size{0};
     } crew{std::addressof(body)};
-    Job job;
-    job.call = [](void* ctx, i64 seat, int) {
-      Crew& c = *static_cast<Crew*>(ctx);
-      int size, spins = 0;
-      while (!(size = c.size.load(std::memory_order_acquire))) {
-        if (++spins < 20000) relax_cpu();
-        else std::this_thread::yield();
-      }
-      (*c.body)(static_cast<int>(seat) + 1, size, *c.barrier);
-    };
-    job.ctx = &crew;
-    job.chunks = seats;
-    job.helpers = static_cast<int>(seats);
-    open(job, static_cast<int>(seats));
+    Slot& job = open(
+        [](void* ctx, i64 seat, int) {
+          Crew& c = *static_cast<Crew*>(ctx);
+          int size, spins = 0;
+          while (!(size = c.size.load(std::memory_order_acquire))) {
+            if (++spins < 20000) relax_cpu();
+            else std::this_thread::yield();
+          }
+          (*c.body)(static_cast<int>(seat) + 1, size, *c.barrier);
+        },
+        &crew,
+        seats,
+        static_cast<int>(seats),
+        static_cast<int>(seats));
     const double start = seconds();
     while (job.next.load(std::memory_order_relaxed) < seats && seconds() - start < kPatience) relax_cpu();
     const int size = static_cast<int>(std::min(seats, job.next.exchange(seats, std::memory_order_acq_rel))) + 1;
@@ -245,24 +245,25 @@ class Pool {
     crew.barrier = &barrier;
     crew.size.store(size, std::memory_order_release);
     body(0, size, barrier);
-    close(job);
+    (void)close(job);
   }
 
  private:
-  static constexpr double kIdle = 1e-2;      // seconds a worker stays awake without work
+  static constexpr double kIdle = 5e-5;      // 50 us brief spin before futex sleep (zero 10 ms CPU burn)
   static constexpr double kPatience = 1e-3;  // seconds a leader waits for its members
-  struct Job {
+  static constexpr int kMaxJobs = 64;        // permanent Pool-owned slots (zero stack-use-after-return!)
+
+  struct alignas(64) Slot {
+    std::atomic<u64> state{0};  // 0 = free, 1 = exclusive (publishing/closing), even >= 2 = live gen
+    std::atomic<int> inside{0};
+    std::atomic<int> joined{0};
+    std::atomic<i64> next{0};
     void (*call)(void*, i64, int) = nullptr;
     void* ctx = nullptr;
     i64 chunks = 0;
     int helpers = 0;
-    int joined = 0;  // guarded by lock_
-    std::atomic<i64> next{0};
-    std::atomic<int> inside{0};
     std::exception_ptr error;
     std::mutex error_lock;
-    Job* prev = nullptr;
-    Job* after = nullptr;
   };
 
   static std::mutex& gate() {
@@ -274,97 +275,139 @@ class Pool {
     return p;
   }
 
-  static void work(Job& job, int slot) {
+  static void work(Slot& job, int slot_id) {
     try {
-      for (i64 c; (c = job.next.fetch_add(1, std::memory_order_relaxed)) < job.chunks;) job.call(job.ctx, c, slot);
+      for (i64 c; (c = job.next.fetch_add(1, std::memory_order_relaxed)) < job.chunks;) job.call(job.ctx, c, slot_id);
     } catch (...) {
       std::lock_guard<std::mutex> guard(job.error_lock);
       if (!job.error) job.error = std::current_exception();
-      job.next.store(job.chunks);
+      job.next.store(job.chunks, std::memory_order_relaxed);
     }
   }
 
-  // Workers without a job, once there are at least `wanted` of them in all.
   int idle(int wanted) {
-    std::lock_guard<std::mutex> guard(lock_);
     hire(wanted);
-    return idle_;
+    return std::max(0, idle_.load(std::memory_order_acquire));
   }
+
   void hire(int wanted) {
+    if (hired_.load(std::memory_order_acquire) >= wanted) return;
+    std::lock_guard<std::mutex> guard(hire_lock_);
     while (static_cast<int>(workers_.size()) < wanted) {
+      idle_.fetch_add(1, std::memory_order_relaxed);
       workers_.emplace_back([this] { loop(); });
-      ++idle_;
+      hired_.store(static_cast<int>(workers_.size()), std::memory_order_release);
     }
   }
 
-  void open(Job& job, int wanted) {
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      hire(wanted);
-      job.after = head_;
-      if (head_) head_->prev = &job;
-      head_ = &job;
+  Slot& open(void (*call)(void*, i64, int), void* ctx, i64 chunks, int helpers, int wanted) {
+    hire(wanted);
+    Slot* s = nullptr;
+    while (!s) {
+      for (int k = 0; k < kMaxJobs; ++k) {
+        u64 expected = 0;
+        if (slots_[k].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+          s = &slots_[k];
+          break;
+        }
+      }
+      if (!s) std::this_thread::yield();
     }
+    s->call = call;
+    s->ctx = ctx;
+    s->chunks = chunks;
+    s->helpers = helpers;
+    s->joined.store(0, std::memory_order_relaxed);
+    s->next.store(0, std::memory_order_relaxed);
+    s->error = nullptr;
+    const u64 gen = next_gen_.fetch_add(2, std::memory_order_relaxed) + 2;
+    s->state.store(gen, std::memory_order_release);
+    active_jobs_.fetch_add(1, std::memory_order_acq_rel);
     epoch_.fetch_add(1, std::memory_order_seq_cst);
-    if (sleeping_.load(std::memory_order_seq_cst) > 0) epoch_.notify_all();
+    const int slp = sleeping_.load(std::memory_order_seq_cst);
+    if (slp > 0) {
+      const int awake_idle = idle_.load(std::memory_order_seq_cst) - slp;
+      const int need_wake = helpers - (awake_idle > 0 ? awake_idle : 0);
+      if (need_wake == 1) epoch_.notify_one();
+      else if (need_wake > 1) epoch_.notify_all();
+    }
+    return *s;
   }
 
-  void close(Job& job) {
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      if (job.prev) job.prev->after = job.after;
-      if (job.after) job.after->prev = job.prev;
-      if (head_ == &job) head_ = job.after;
-    }
+  std::exception_ptr close(Slot& s) {
+    s.state.store(1, std::memory_order_seq_cst);
+    active_jobs_.fetch_sub(1, std::memory_order_acq_rel);
     int spins = 0;
-    while (job.inside.load(std::memory_order_acquire) > 0) {
-      if (++spins < 4096) relax_cpu();
+    while (s.inside.load(std::memory_order_seq_cst) > 0) {
+      if (++spins < 1024) relax_cpu();
       else std::this_thread::yield();
     }
+    std::exception_ptr err = s.error;
+    s.error = nullptr;
+    s.ctx = nullptr;
+    s.call = nullptr;
+    s.state.store(0, std::memory_order_release);
+    return err;
   }
 
-  Job* join(int& slot) {
-    std::lock_guard<std::mutex> guard(lock_);
-    for (Job* j = head_; j; j = j->after) {
-      if (j->joined < j->helpers && j->next.load(std::memory_order_relaxed) < j->chunks) {
-        slot = ++j->joined;
-        j->inside.fetch_add(1, std::memory_order_relaxed);
-        --idle_;
-        return j;
+  Slot* join(int& slot_id) {
+    if (active_jobs_.load(std::memory_order_acquire) <= 0) return nullptr;
+    for (int k = 0; k < kMaxJobs; ++k) {
+      Slot& s = slots_[k];
+      const u64 g = s.state.load(std::memory_order_acquire);
+      if (g < 2 || (g & 1ULL)) continue;
+      s.inside.fetch_add(1, std::memory_order_seq_cst);
+      if (s.state.load(std::memory_order_seq_cst) != g) {
+        s.inside.fetch_sub(1, std::memory_order_release);
+        continue;
       }
+      if (s.next.load(std::memory_order_relaxed) < s.chunks) {
+        const int prev = s.joined.fetch_add(1, std::memory_order_acq_rel);
+        if (prev < s.helpers) {
+          slot_id = prev + 1;
+          idle_.fetch_sub(1, std::memory_order_relaxed);
+          return &s;
+        }
+        s.joined.fetch_sub(1, std::memory_order_relaxed);
+      }
+      s.inside.fetch_sub(1, std::memory_order_release);
     }
     return nullptr;
   }
 
   void loop() {
     for (;;) {
-      const u32 seen = epoch_.load(std::memory_order_seq_cst);
-      int slot = 0;
-      if (Job* j = join(slot)) {
-        work(*j, slot);
-        {
-          std::lock_guard<std::mutex> guard(lock_);
-          ++idle_;
-        }
-        j->inside.fetch_sub(1, std::memory_order_release);
+      const u64 seen = epoch_.load(std::memory_order_seq_cst);
+      int slot_id = 0;
+      if (Slot* s = join(slot_id)) {
+        work(*s, slot_id);
+        idle_.fetch_add(1, std::memory_order_relaxed);
+        s->inside.fetch_sub(1, std::memory_order_release);
         continue;
       }
-      const double start = seconds();
-      do {
-        for (int i = 0; i < 64 && epoch_.load(std::memory_order_relaxed) == seen; ++i) relax_cpu();
-      } while (epoch_.load(std::memory_order_relaxed) == seen && seconds() - start < kIdle);
+      if (active_jobs_.load(std::memory_order_relaxed) == 0) {
+        const double start = seconds();
+        do {
+          for (int i = 0; i < 64 && epoch_.load(std::memory_order_relaxed) == seen; ++i) relax_cpu();
+        } while (epoch_.load(std::memory_order_relaxed) == seen && seconds() - start < kIdle);
+      }
       if (epoch_.load(std::memory_order_seq_cst) != seen) continue;
       sleeping_.fetch_add(1, std::memory_order_seq_cst);
-      epoch_.wait(seen, std::memory_order_seq_cst);
+      if (epoch_.load(std::memory_order_seq_cst) == seen) {
+        epoch_.wait(seen, std::memory_order_seq_cst);
+      }
       sleeping_.fetch_sub(1, std::memory_order_seq_cst);
     }
   }
 
-  std::mutex lock_;
+  std::mutex hire_lock_;
   std::vector<std::thread> workers_;
-  Job* head_ = nullptr;
-  int idle_ = 0;  // guarded by lock_
-  std::atomic<u32> epoch_{0};
+  std::atomic<int> hired_{0};
+  std::atomic<int> idle_{0};
+  std::atomic<int> active_jobs_{0};
+  std::atomic<u64> next_gen_{0};
+  Slot slots_[kMaxJobs];
+  std::atomic<u64> epoch_{0};
   std::atomic<int> sleeping_{0};
 };
 

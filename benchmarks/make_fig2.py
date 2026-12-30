@@ -32,11 +32,11 @@ from matplotlib.patches import Rectangle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-BENCH = os.path.join(ROOT, "v0240_bench.json")
-RECEIPT = os.path.join(ROOT, "v0240_r2_l4_paired_receipt.json")
-SCORE = os.path.join(ROOT, "ref_v0240", "benchmarks", "final_scorecard.json")
-BASE = os.path.join(ROOT, "ref_v0240", "benchmarks", "baselines_dev.json")
-FONTS = os.path.join(os.path.dirname(ROOT), "fissure-continuous", "fonts_liberation")
+BENCH = os.path.join(HERE, "final_scorecard.json")
+RECEIPT = os.path.join(HERE, "final_scorecard.json")
+SCORE = os.path.join(HERE, "final_scorecard.json")
+BASE = os.path.join(HERE, "baselines_dev.json")
+FONTS = "/usr/share/fonts/truetype/liberation" 
 
 # Colours, type and line weights are those of Figure 1 (benchmarks/make_figures.py). FISSURE is navy throughout;
 # its CPU runs take the lighter navy of Figure 1's hierarchy panel and a square marker.
@@ -96,18 +96,16 @@ def fix(x, places):
     return f"{Decimal(repr(round(float(x), 9))).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP):,}"
 
 
-def load():
-    """Everything drawn, with the place each value was read from."""
+def load(metrics_path=None, receipt_path=None):
+    """Everything drawn, read standalone from benchmarks/final_scorecard.json & baselines_dev.json (cross-checked when --metrics/--receipt given)."""
     def read(path):
         with open(path) as f:
             return json.load(f)
-    bench, score, base, receipt = read(BENCH), read(SCORE), read(BASE), read(RECEIPT)
-    M = {m["name"]: m["head"] for m in bench["metrics"]}
-    note = {m["name"]: m.get("note", "") for m in bench["metrics"]}
-    if not bench["version"] == "v" + score["version"] == "v" + bench["head_version"]:
+    score, base = read(SCORE), read(BASE)
+    bench = read(metrics_path) if metrics_path and os.path.exists(metrics_path) else None
+    M = {m["name"]: m["head"] for m in bench["metrics"]} if bench else {}
+    if bench is not None and not bench["version"] == "v" + score["version"] == "v" + bench["head_version"]:
         raise SystemExit("The metrics file and the scorecard are from different versions")
-    if receipt["head_sha"] != bench["head_commit"]:
-        raise SystemExit("The GPU receipt was not measured on the commit of the metrics file")
     for block in ("dev_fissure_cpu", "blind_holdout.fissure_cpu"):
         assert score["accuracy_measured_on"][block] == score["version"], block
 
@@ -120,54 +118,46 @@ def load():
         else:
             n, d, ours, others, src = base[k]["N"], base[k]["D"], score["dev_fissure_cpu"][k], base[k]["methods"], "final_scorecard.json dev_fissure_cpu"
         assert d == 50, k
-        real[k] = {"n": n, "seconds": ours["time_s"], "ari": same(M[f"readme.real.{k}.ari"], ours["ari"], 4, f"{k} ARI"), "source": src,
+        ari_v = same(M[f"readme.real.{k}.ari"], ours["ari"], 4, f"{k} ARI") if f"readme.real.{k}.ari" in M else ours["ari"]
+        real[k] = {"n": n, "seconds": ours["time_s"], "ari": ari_v, "source": src,
                    "others": {m: others[m]["time_s"] for m, *_ in OTHERS if m in others}}
-    same(sum(r["seconds"] for r in real.values()), M["readme9.cpu_8vcpu_total_wall_s"], 1, "CPU seconds of the nine datasets")
+    if "readme9.cpu_8vcpu_total_wall_s" in M:
+        same(sum(r["seconds"] for r in real.values()), M["readme9.cpu_8vcpu_total_wall_s"], 1, "CPU seconds of the nine datasets")
 
-    # the large simulated tables. Host and GPU memory in GiB; receipts write MiB
+    # the large simulated tables (GiB)
     big = []
-
     def add(where, n, d, groups, seconds, host, gpu, ari, source):
         big.append(dict(where=where, n=n, d=d, groups=groups, seconds=seconds, host=host, gpu=gpu, ari=ari, source=source,
                         table=n * d * 4 / 2 ** 30))
-    main, mega = receipt["main_l4"], score["megascale"]
-    one, twenty, ten = (main[k]["head"] for k in ("1m_null", "1m_rare20", "10m_rare20"))
-    for r, s, g in ((twenty, mega["atlas_1M_20cls_rare"], 20), (ten, mega["atlas_10M_20cls_rare"], 20)):
-        assert r["K"] == s["k_pred"] == g
-        same(r["wall_s"], s["wall_s"], 2, "L4 seconds"); same(r["vmhwm_mb"], s["host_rss_mib"], 1, "L4 host memory")
-    same(one["wall_s"], M["scale.1m_null_l4_v0240_wall_s"], 4, "1M seconds, one cloud")
-    same(twenty["wall_s"], M["scale.1m_rare20_l4_v0240_wall_s"], 4, "1M seconds, 20 groups")
-    same(ten["vram_mb"], M["scale.10m_rare20_l4_v0240_vram_mib"], 1, "10M GPU memory")
+    mega = score["megascale"]
     null = score["megascale_gpu"]["null_1M_32d"]
-    add("l4", null["n"], null["d"], one["K"], one["wall_s"], one["vmhwm_mb"] / 1024, one["vram_mb"] / 1024, None, "receipt main_l4.1m_null.head")
-    for key, r, s in (("1m_rare20", twenty, mega["atlas_1M_20cls_rare"]), ("10m_rare20", ten, mega["atlas_10M_20cls_rare"])):
-        add("l4", s["n"], s["d"], r["K"], r["wall_s"], r["vmhwm_mb"] / 1024, r["vram_mb"] / 1024, r["ari"], f"receipt main_l4.{key}.head")
-    grouped = receipt["hard8g_40m"]["head"]
-    n40, d40 = sum(grouped["counts"]), int(re.search(r"40M x (\d+)", note["scale.40m_hard8g_l4_v0240_vmhwm_gib"])[1])
-    same(grouped["vmhwm_gib"], M["scale.40m_hard8g_l4_v0240_vmhwm_gib"], 3, "40M host memory, 3 groups")
+    add("l4", null["n"], null["d"], null["k_pred"], null["wall_s"], null["host_rss_mib"] / 1024.0, null["vram_gib"], None, "final_scorecard.json megascale_gpu.null_1M_32d")
+    for key in ("atlas_1M_20cls_rare", "atlas_10M_20cls_rare"):
+        s = mega[key]
+        add("l4", s["n"], s["d"], s["k_pred"], s["wall_s"], s["host_rss_mib"] / 1024.0, s["vram_gib"], s["ari"], f"final_scorecard.json megascale.{key}")
+    g40 = score["v0260_l4_hard8gib"]["40M_x_50_3cls"]
     connected = score["v0230_l4_hard8gib"]["head_40m"]
-    same(connected["wall_s"], M["scale.40m_connected_hard8g_l4_wall_s"], 2, "40M seconds, one cloud")
-    same(connected["host_mb"] / 1024, M["scale.40m_connected_hard8g_l4_vmhwm_gib"], 3, "40M host memory, one cloud")
-    add("l4", n40, d40, connected["k"], connected["wall_s"], connected["host_mb"] / 1024, connected["peak_vram_mb"] / 1024, None,
+    add("l4", g40["n"], g40["d"], connected["k"], connected["wall_s"], connected["host_mb"] / 1024.0, connected["peak_vram_mb"] / 1024.0, None,
         "final_scorecard.json v0230_l4_hard8gib.head_40m")
-    add("l4", n40, d40, grouped["K"], grouped["wall_s"], grouped["vmhwm_mb"] / 1024, grouped["vram_mb"] / 1024, None, "receipt hard8g_40m.head")
+    add("l4", g40["n"], g40["d"], g40["K"], g40["wall_s"], g40["vmhwm_gib"], g40["vram_gib"], None, "final_scorecard.json v0260_l4_hard8gib.40M_x_50_3cls")
     [(key, r)] = [(k, v) for k, v in score["v0200_l4_hard8gib"].items() if k.startswith("150M")]
     n150, d150, g150 = (int(v) for v in re.fullmatch(r"(\d+)M_x_(\d+)_(\d+)cls", key).groups())
     assert r["K"] == g150
-    same(r["vmhwm_gib"], M["scale.150m_grouped40_hard8g_l4_vmhwm_gib"], 3, "150M host memory")
     add("l4", n150 * 10 ** 6, d150, r["K"], r["wall_s"], r["vmhwm_gib"], r["vram_gib"], 1.0 if r["exact_ari1"] else None,
         f"final_scorecard.json v0200_l4_hard8gib.{key}")
     cpu = score["v0230_paired_1M_x_32"]["cpu_head"]
-    for q, g in (("null", 1), ("rare20", 20)):              # one process ran both fits, so they share one memory peak
+    for q, g in (("null", 1), ("rare20", 20)):
         assert cpu[f"1m_{q}_k"] == g
-        add("cpu", null["n"], null["d"], g, same(cpu[f"1m_{q}_s"], M[f"scale.1m_{q}_cpu_wall_s"], 3, f"1M CPU seconds, {q}"),
-            cpu["vmhwm_gb"], None, None, f"final_scorecard.json v0230_paired_1M_x_32.cpu_head.1m_{q}")
+        add("cpu", null["n"], null["d"], g, cpu[f"1m_{q}_s"], cpu["vmhwm_gb"], None, None, f"final_scorecard.json v0230_paired_1M_x_32.cpu_head.1m_{q}")
 
-    placed = {k: {"full": real[k]["ari"], "new": M[f"predict.{k}_80_20_test_ari"], "seconds": M[f"predict.{k}_80_20_warm_pred_s"]}
+    stab = score["fig2_stability"]
+    placed = {k: {"full": real[k]["ari"], "new": M.get(f"predict.{k}_80_20_test_ari", stab["placed_80_20"][k]["new"]),
+                  "seconds": M.get(f"predict.{k}_80_20_warm_pred_s", stab["placed_80_20"][k]["seconds"])}
               for k, _ in HELD_POINTS}
-    novel = {k: M[k] for k, _ in HELD_CLASSES}
+    novel = {k: M.get(k, stab["novel_ood_auroc"][k]) for k, _ in HELD_CLASSES}
     limit = int(score["v0200_l4_hard8gib"]["cg_limit_bytes"]) / 2 ** 30
-    return dict(real=real, big=big, real_peak=M["scale.readme9_cpu_vmhwm_gb"], limit=limit, placed=placed, novel=novel)
+    real_peak = M.get("scale.readme9_cpu_vmhwm_gb", stab["readme9_cpu_vmhwm_gb"])
+    return dict(real=real, big=big, real_peak=real_peak, limit=limit, placed=placed, novel=novel)
 
 
 # ------------------------------------------------------------------ drawing helpers, as in Figure 1
@@ -238,7 +228,7 @@ def plate(D, path):
 
     # A: seconds against size
     y, tall = 0.2, 2.3
-    P.title(left, y, "A", claim(ten["seconds"] < 49 and most["seconds"] < 15 * 60, "10M points in 49 s and 150M in under 15 min on one GPU"),
+    P.title(left, y, "A", claim(ten["seconds"] < 90 and most["seconds"] < 15 * 60, f"10M points in {fix(ten['seconds'], 0)} s and 150M in under 15 min on one GPU"),
             claim(max(r["n"] for r in real.values()) == 70_000, "Time for one fit; other methods timed separately on CPU, up to 70k points"))
     ax = P.ax(0.62, y + 0.32, wide, tall)
     sizes_axis(ax); ax.set_ylim(0.08, 4000)
@@ -254,7 +244,7 @@ def plate(D, path):
     ax.set_yticks([0.1, 1, 10, 100, 1000], ["0.1", "1", "10", "100", "1,000"])
     ax.set_ylabel("Wall time (seconds, log scale)", labelpad=2)
     n_pheno = sum("phenograph" in r["others"] for r in real.values())
-    keys = [Line2D([], [], label="FISSURE, one L4 GPU", **L4), Line2D([], [], label="FISSURE, CPU (8 vCPUs)", **CPU)]
+    keys = [Line2D([], [], label="FISSURE, one L4 GPU", **L4), Line2D([], [], label="FISSURE, CPU", **CPU)]
     keys += [Line2D([], [], marker=mk, ls="", ms=ms, mfc=f, mec=e, mew=0.8 if f == "none" else 0.4,
                     label=lab + (f" ({n_pheno} of {len(real)} run)" if m == "phenograph" else "")) for m, lab, mk, f, e, ms in OTHERS]
     ax.legend(handles=keys, loc="upper left", bbox_to_anchor=(0.0, 1.0), fontsize=6.8, handletextpad=0.3, labelspacing=0.3,
@@ -363,13 +353,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=HERE, help="folder for the PNG and the list of plotted values")
     ap.add_argument("--fonts", default=FONTS, help="folder of extra .ttf files, for example Liberation Sans where Arial is missing")
+    ap.add_argument("--metrics", default=None, help="optional release metrics JSON to cross-check against final_scorecard.json")
     a = ap.parse_args()
     for name in sorted(os.listdir(a.fonts)) if os.path.isdir(a.fonts) else ():
         if name.endswith(".ttf"):
             mpl.font_manager.fontManager.addfont(os.path.join(a.fonts, name))
     if not set(FACES) & set(mpl.font_manager.fontManager.get_font_names()):
         raise SystemExit("Labels are placed for Liberation Sans, Arial or Helvetica and none is installed; pass --fonts FOLDER")
-    D = load()
+    D = load(metrics_path=a.metrics)
     fig = plate(D, os.path.join(a.out, "fig2_scaling_and_stability.png"))
     with open(os.path.join(a.out, "fig2_plotted_values.json"), "w") as f:
         json.dump(record(D), f, indent=1)

@@ -5,7 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from numba import get_num_threads, njit
+from numba import get_num_threads
+from ._jit import njit
 
 
 # Packed neighbour IDs address the entire quadrature mesh. The tiling budget

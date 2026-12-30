@@ -27,6 +27,9 @@ from scipy import sparse
 from ._graph import _build_graph, _contacts, graph, shell
 from ._knn import CAPACITY, query_knn, resolve_device
 from . import _view
+from pathlib import Path
+from ._graph_embed import fit_graph_with_fissure
+from ._io import load_model, save_model
 from ._pbx import is_pbx_source, load_pbx_matrix, load_pbx_matrix_with_ref
 from ._parts import Part, assemble, level, meet, name, tell, unite, names
 from ._propose import contract, propose, refine
@@ -1343,8 +1346,13 @@ class Fissure:
     Markov chains and are inferred on their own empirical supports.
     """
 
-    def __init__(self, device: str = "auto") -> None:
+    def __init__(self, device: str = "auto", n_threads: Optional[int] = None) -> None:
         self.device = device
+        if n_threads is not None:
+            if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
+                raise ValueError(f"n_threads must be a positive integer or None, got {n_threads!r}.")
+            n_threads = int(n_threads)
+        self.n_threads = n_threads
         self.labels_ = None
         self.n_clusters_ = 0
         self.linkage_ = None
@@ -1958,6 +1966,42 @@ class Fissure:
         """Fit and return leaf IDs in the input row order."""
         return self.fit(X).labels_
 
+    def fit_graph(self, adjacency) -> "Fissure":
+        """Cluster a precomputed sparse or dense non-negative adjacency/connectivities graph."""
+        labels, n_clusters, linkage, stats = fit_graph_with_fissure(
+            Fissure, adjacency, device=self.device, n_threads=self.n_threads
+        )
+        self.labels_ = labels
+        self.n_clusters_ = n_clusters
+        self.linkage_ = linkage
+        self.stats_ = stats
+        self._graph_only = True
+        self._X_ref = None
+        self._labels_ref = None
+        self._counts_ref = None
+        self._rho_ref = None
+        self._tau2_ref = None
+        self._k_ref = 0
+        self._origin_ = None
+        self._mean_ = None
+        self._pbx_ref = None
+        self._part_cache = {}
+        self._candidate_labels = None
+        self._candidate_labels_ref = None
+        self._candidate_joins = None
+        self._children = None
+        self._cc_labels_ref = None
+        return self
+
+    def save(self, path) -> Path:
+        """Save this fitted model to a pickle-free .npz archive."""
+        return save_model(self, path)
+
+    @classmethod
+    def load(cls, path, *, device: Optional[str] = None, n_threads: Optional[int] = None) -> "Fissure":
+        """Reload a fitted model saved with Fissure.save() without pickle."""
+        return load_model(cls, path, device=device, n_threads=n_threads)
+
     def _leaf_to_coarse_map(self, n_clusters: int) -> np.ndarray:
         requested = _validate_n_clusters(n_clusters)
         k = self.n_clusters_
@@ -2370,6 +2414,8 @@ class Fissure:
         return probs.astype(np.float32), novelty
 
     def _transfer(self, X_new, *, probabilities, labels_ref=None, n_classes=None, fine_map=None, fine_n_classes=None, need_novelty=True):
+        if getattr(self, "_graph_only", False):
+            raise ValueError("predict()/predict_proba() is not available on a model fitted via fit_graph() without feature coordinates.")
         if self._X_ref is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
         if is_pbx_source(X_new):
@@ -2414,6 +2460,8 @@ class Fissure:
         return pred, conf, novelty
 
     def _transfer_cut(self, X_new: np.ndarray, n_clusters: Optional[int], *, need_novelty: bool = True):
+        if getattr(self, "_graph_only", False):
+            raise ValueError("predict()/predict_proba() is not available on a model fitted via fit_graph() without feature coordinates.")
         if self._X_ref is None:
             raise RuntimeError("Fissure instance is not fitted yet.")
         if n_clusters is None:
@@ -2447,6 +2495,6 @@ class Fissure:
         labels, _, _, _ = self._transfer_cut(X_new, n_clusters, need_novelty=False)
         return labels
 
-def fissure(X: np.ndarray, device: str = "auto") -> np.ndarray:
+def fissure(X: np.ndarray, device: str = "auto", n_threads: Optional[int] = None) -> np.ndarray:
     """Fit FISSURE and return flat cluster labels."""
-    return Fissure(device=device).fit_predict(X)
+    return Fissure(device=device, n_threads=n_threads).fit_predict(X)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -88,14 +89,36 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
     if raw_size < 0:
         raise PbxError(f"Negative raw_size {raw_size} in PBX stream")
     if codec == CODEC_NONE:
-        out = bytes(data)
+        if len(data) != raw_size:
+            raise PbxError(f"Uncompressed block length {len(data)} != directory size {raw_size}")
+        return bytes(data)
     elif codec == CODEC_DEFLATE:
-        out = zlib.decompress(data, -15, raw_size or 1)
+        # RFC 1951 theoretical maximum deflate expansion ratio is 1032:1; reject impossible
+        # pre-allocation sizes before touching zlib and stream with an explicit output cap.
+        if raw_size > 1032 * len(data) + 64:
+            raise PbxError(
+                f"Deflate raw_size {raw_size} exceeds RFC 1951 bound for {len(data)}-byte stream"
+            )
+        try:
+            dobj = zlib.decompressobj(-15)
+            out = dobj.decompress(data, raw_size + 1)
+            if not dobj.eof or dobj.unconsumed_tail or dobj.unused_data:
+                raise PbxError(f"Deflate stream exceeds declared raw_size {raw_size}")
+            tail = dobj.flush()
+            if tail:
+                out += tail
+        except zlib.error as exc:
+            raise PbxError(f"Corrupt deflate stream in PBX: {exc}") from exc
     elif codec == CODEC_ZSTD:
         out = None
         try:
             from compression import zstd as _py_zstd
-            out = _py_zstd.decompress(data)
+            zd = _py_zstd.ZstdDecompressor()
+            out = zd.decompress(data, max_length=raw_size + 1)
+            if not zd.eof:
+                raise PbxError(f"Zstd stream exceeds declared raw_size {raw_size}")
+        except PbxError:
+            raise
         except Exception:
             pass
         if out is None:
@@ -107,7 +130,23 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
                     "(or Python 3.14 `compression.zstd`); install `zstandard` or use `read_counts()` "
                     "which falls back automatically to deflate-raw gene shards."
                 ) from exc
-            out = zstandard.ZstdDecompressor().decompress(data, max_output_size=raw_size)
+            try:
+                chunks = []
+                total_read = 0
+                with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data), read_across_frames=True) as zr:
+                    while True:
+                        chunk = zr.read(min(65536, raw_size + 1 - total_read))
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > raw_size:
+                            raise PbxError(f"Zstd stream exceeds declared raw_size {raw_size}")
+                        chunks.append(chunk)
+                out = b"".join(chunks)
+            except PbxError:
+                raise
+            except Exception as exc:
+                raise PbxError(f"Zstd decompression failed for raw_size {raw_size}: {exc}") from exc
     else:
         raise PbxError(f"Unsupported .pbx codec {codec}")
     if len(out) != raw_size:
@@ -537,10 +576,26 @@ class PbxReader:
         if lat is not None:
             obsm["X_latent"] = lat
         X = self.read_counts_csr() if load_counts else None
+        gnames_tmp = self.gene_names()
+        gids_tmp = self.gene_ids()
+        seen_gid: dict[str, int] = {}
+        for gid in gids_tmp:
+            seen_gid[gid] = seen_gid.get(gid, 0) + 1
+        has_dup_gid = any(c > 1 for c in seen_gid.values())
+        gids_dup = [seen_gid[gid] > 1 for gid in gids_tmp]
         a = ad.AnnData(
             X=X,
             obs=pd.DataFrame(obs, index=pd.Index(self.barcodes(), name="barcode")),
-            var=pd.DataFrame({"gene_name": self.gene_names()}, index=pd.Index(self.gene_ids(), name="gene_id")),
+            var=pd.DataFrame(
+                {"gene_name": self.gene_names()},
+                index=pd.Index(
+                    [
+                        f"{nm}_{gid}" if (gids_dup[idx] and nm != gid) else gid
+                        for idx, (nm, gid) in enumerate(zip(gnames_tmp, gids_tmp))
+                    ] if has_dup_gid else gids_tmp,
+                    name="gene_id",
+                ),
+            ),
             obsm=obsm,
         )
         if "gene/svg" in self.blocks:
@@ -697,6 +752,224 @@ def _deterministic_pca_fit(
     return np.ascontiguousarray(Z, dtype=np.float32), np.ascontiguousarray(mean, dtype=np.float64), comps
 
 
+def _is_backed_matrix(mat: Any) -> bool:
+    """True for on-disk backed HDF5/Zarr matrices (not in-memory ndarray or scipy sparse)."""
+    from scipy import sparse
+    return not isinstance(mat, np.ndarray) and not sparse.issparse(mat)
+
+
+def fit_streamed_counts_pca(
+    X_like: Any,
+    gene_names: Sequence[str],
+    gene_ids: Optional[Sequence[str]] = None,
+    *,
+    file_id: str = "",
+    max_hvgs: int = _PBX_MAX_HVGS,
+    n_pcs: int = _PBX_MAX_PCS,
+    slab_rows: int = 4096,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """3-pass out-of-core 4096-row streaming HVG + exact Gram PCA(50) (zero full-matrix copy).
+
+    Works identically on backed='r' AnnData HDF5 SparseDataset/Dataset, scipy sparse CSR,
+    and dense numpy arrays. Matches fit_pbx_counts_pca() to floating-point precision on
+    non-negative count tables while keeping peak RAM O(slab_rows * max_hvgs).
+    """
+    from scipy import sparse
+
+    n_cells, n_genes = int(X_like.shape[0]), int(X_like.shape[1])
+    g_names = [str(g) for g in gene_names]
+    g_ids = [str(g) for g in (gene_ids if gene_ids is not None else g_names)]
+    if n_cells == 0 or n_genes == 0:
+        Z = np.zeros((n_cells, 0), dtype=np.float32)
+        return Z, {"rep": "counts_pca", "mode": "counts_lognorm", "file_id": str(file_id), "shared_latent_id": "", "n_features": 0}
+
+    def _read_slab(i0: int, i1: int):
+        raw = X_like[i0:i1]
+        if sparse.issparse(raw):
+            return raw.tocsr().astype(np.float32, copy=True)
+        return np.asarray(raw, dtype=np.float32)
+
+    def _norm_log1p_slab(slab):
+        if sparse.issparse(slab):
+            rs = np.asarray(slab.sum(axis=1), dtype=np.float64).ravel()
+            scale = (1e4 / np.maximum(rs, 1.0)).astype(np.float32)
+            # In-place row scaling on owned slab copy (zero extra sparse matrix!)
+            counts = np.diff(slab.indptr)
+            if slab.data.size:
+                slab.data *= np.repeat(scale, counts)
+                np.log1p(slab.data, out=slab.data)
+            return slab
+        rs = slab.astype(np.float64, copy=False).sum(axis=1)
+        scale = (1e4 / np.maximum(rs, 1.0)).astype(np.float32)
+        out = slab * scale[:, None]
+        np.log1p(out, out=out)
+        return out
+
+    # Fast sequential column-slab path for backed HDF5 CSC matrices (avoids HDF5 row-slice decompression storms!).
+    is_backed_csc = _is_backed_matrix(X_like) and getattr(X_like, "format_str", None) == "csc"
+    if is_backed_csc:
+        col_slab = 2048
+        rs_all = np.zeros(n_cells, dtype=np.float64)
+        has_bad_csc = False
+        for j0 in range(0, n_genes, col_slab):
+            j1 = min(n_genes, j0 + col_slab)
+            blk = X_like[:, j0:j1].tocsc().astype(np.float32, copy=True)
+            if blk.data.size:
+                if not np.isfinite(blk.data).all() or float(blk.data.min()) < 0.0:
+                    has_bad_csc = True
+                    break
+                rs_all += np.asarray(blk.sum(axis=1), dtype=np.float64).ravel()
+        if has_bad_csc:
+            return fit_pbx_counts_pca(X_like[:], g_names, g_ids, file_id=file_id, max_hvgs=max_hvgs, n_pcs=n_pcs, _allow_stream=False)
+        scale_all = (1e4 / np.maximum(rs_all, 1.0)).astype(np.float32)
+        sum_g = np.zeros(n_genes, dtype=np.float64)
+        sum2_g = np.zeros(n_genes, dtype=np.float64)
+        for j0 in range(0, n_genes, col_slab):
+            j1 = min(n_genes, j0 + col_slab)
+            blk = X_like[:, j0:j1].tocsc().astype(np.float32, copy=True)
+            if blk.data.size:
+                blk.data *= scale_all[blk.indices]
+                np.log1p(blk.data, out=blk.data)
+                sum_g[j0:j1] = np.asarray(blk.sum(axis=0), dtype=np.float64).ravel()
+                blk_sq = blk.copy()
+                blk_sq.data = blk_sq.data.astype(np.float64) ** 2
+                sum2_g[j0:j1] = np.asarray(blk_sq.sum(axis=0), dtype=np.float64).ravel()
+        mu = sum_g / float(n_cells)
+        var = np.maximum(sum2_g / float(n_cells) - mu * mu, 0.0)
+        n_hvg = min(int(max_hvgs), n_genes)
+        order = np.lexsort((np.arange(n_genes, dtype=np.int64), -var))
+        hvg_idx = np.sort(order[:n_hvg])
+        # Extract ONLY the <=2000 HVG columns sequentially (compact CSR) and stream exact Gram + projection!
+        hvg_csc = X_like[:, hvg_idx].tocsc().astype(np.float32, copy=True)
+        if hvg_csc.data.size:
+            hvg_csc.data *= scale_all[hvg_csc.indices]
+            np.log1p(hvg_csc.data, out=hvg_csc.data)
+        hvg_csr = hvg_csc.tocsr()
+        del hvg_csc
+        G = np.zeros((n_hvg, n_hvg), dtype=np.float64)
+        hvg_sum = np.zeros(n_hvg, dtype=np.float64)
+        for i0 in range(0, n_cells, slab_rows):
+            i1 = min(n_cells, i0 + slab_rows)
+            M_blk = hvg_csr[i0:i1].toarray().astype(np.float64, copy=False)
+            hvg_sum += M_blk.sum(axis=0)
+            G += M_blk.T @ M_blk
+        ref_mean = hvg_sum / float(n_cells)
+        G -= float(n_cells) * np.outer(ref_mean, ref_mean)
+        G = 0.5 * (G + G.T)
+        evals, evecs = np.linalg.eigh(G)
+        k = min(int(n_pcs), n_hvg, max(1, n_cells - 1))
+        top_idx = np.argsort(evals)[::-1][:k]
+        comps = evecs[:, top_idx].copy()
+        for j in range(comps.shape[1]):
+            col = comps[:, j]
+            if col[int(np.argmax(np.abs(col)))] < 0.0:
+                comps[:, j] = -col
+        Z = np.empty((n_cells, k), dtype=np.float32)
+        for i0 in range(0, n_cells, slab_rows):
+            i1 = min(n_cells, i0 + slab_rows)
+            M_blk = hvg_csr[i0:i1].toarray().astype(np.float64, copy=False)
+            M_blk -= ref_mean[None, :]
+            Z[i0:i1] = (M_blk @ comps).astype(np.float32)
+        return Z, {
+            "rep": "counts_pca", "mode": "counts_lognorm", "file_id": str(file_id),
+            "shared_latent_id": "", "hvg_idx": np.asarray(hvg_idx, dtype=np.int64),
+            "hvg_names": np.asarray([g_names[int(i)] for i in hvg_idx], dtype=str),
+            "hvg_ids": np.asarray([g_ids[int(i)] for i in hvg_idx], dtype=str),
+            "impute_mean": np.zeros(hvg_idx.size, dtype=np.float64),
+            "mean": ref_mean, "components": comps, "n_features": int(Z.shape[1]),
+        }
+
+    # Pass 1: detect counts vs float_impute and accumulate exact per-gene sum & sum_sq for HVG(2000).
+    sum_g = np.zeros(n_genes, dtype=np.float64)
+    sum2_g = np.zeros(n_genes, dtype=np.float64)
+    has_nonfinite = False
+    has_neg = False
+    for i0 in range(0, n_cells, slab_rows):
+        i1 = min(n_cells, i0 + slab_rows)
+        slab = _read_slab(i0, i1)
+        vals = slab.data if sparse.issparse(slab) else slab
+        if vals.size:
+            if not np.isfinite(vals).all():
+                has_nonfinite = True
+                break
+            if float(vals.min()) < 0.0:
+                has_neg = True
+                break
+        slab = _norm_log1p_slab(slab)
+        if sparse.issparse(slab):
+            sum_g += np.asarray(slab.sum(axis=0), dtype=np.float64).ravel()
+            slab_sq = slab.copy()
+            slab_sq.data = slab_sq.data.astype(np.float64) ** 2
+            sum2_g += np.asarray(slab_sq.sum(axis=0), dtype=np.float64).ravel()
+        else:
+            s64 = slab.astype(np.float64, copy=False)
+            sum_g += s64.sum(axis=0)
+            sum2_g += (s64 * s64).sum(axis=0)
+
+    if has_nonfinite or has_neg:
+        # Rare float/negative/NaN table: fall back once to exact in-memory column-mean imputation path.
+        C_mem = X_like[:] if _is_backed_matrix(X_like) else X_like
+        return fit_pbx_counts_pca(C_mem, g_names, g_ids, file_id=file_id, max_hvgs=max_hvgs, n_pcs=n_pcs, _allow_stream=False)
+
+    mu = sum_g / float(n_cells)
+    var = np.maximum(sum2_g / float(n_cells) - mu * mu, 0.0)
+    n_hvg = min(int(max_hvgs), n_genes)
+    order = np.lexsort((np.arange(n_genes, dtype=np.int64), -var))
+    hvg_idx = np.sort(order[:n_hvg])
+
+    # Pass 2: exact n_hvg x n_hvg Gram matrix G = X_hvg^T X_hvg + parallel-axis centering -> exact eigh!
+    G = np.zeros((n_hvg, n_hvg), dtype=np.float64)
+    hvg_sum = np.zeros(n_hvg, dtype=np.float64)
+    for i0 in range(0, n_cells, slab_rows):
+        i1 = min(n_cells, i0 + slab_rows)
+        slab = _norm_log1p_slab(_read_slab(i0, i1))
+        if sparse.issparse(slab):
+            M_blk = slab[:, hvg_idx].toarray().astype(np.float64, copy=False)
+        else:
+            M_blk = np.asarray(slab[:, hvg_idx], dtype=np.float64)
+        hvg_sum += M_blk.sum(axis=0)
+        G += M_blk.T @ M_blk
+
+    ref_mean = hvg_sum / float(n_cells)
+    G -= float(n_cells) * np.outer(ref_mean, ref_mean)
+    G = 0.5 * (G + G.T)
+    evals, evecs = np.linalg.eigh(G)
+    k = min(int(n_pcs), n_hvg, max(1, n_cells - 1))
+    top_idx = np.argsort(evals)[::-1][:k]
+    comps = evecs[:, top_idx].copy()
+    for j in range(comps.shape[1]):
+        col = comps[:, j]
+        if col[int(np.argmax(np.abs(col)))] < 0.0:
+            comps[:, j] = -col
+
+    # Pass 3: stream exact projection Z = (X_hvg - ref_mean) @ comps into compact float32 (n_cells x k)!
+    Z = np.empty((n_cells, k), dtype=np.float32)
+    for i0 in range(0, n_cells, slab_rows):
+        i1 = min(n_cells, i0 + slab_rows)
+        slab = _norm_log1p_slab(_read_slab(i0, i1))
+        if sparse.issparse(slab):
+            M_blk = slab[:, hvg_idx].toarray().astype(np.float64, copy=False)
+        else:
+            M_blk = np.asarray(slab[:, hvg_idx], dtype=np.float64)
+        M_blk -= ref_mean[None, :]
+        Z[i0:i1] = (M_blk @ comps).astype(np.float32)
+
+    pbx_ref = {
+        "rep": "counts_pca",
+        "mode": "counts_lognorm",
+        "file_id": str(file_id),
+        "shared_latent_id": "",
+        "hvg_idx": np.asarray(hvg_idx, dtype=np.int64),
+        "hvg_names": np.asarray([g_names[int(i)] for i in hvg_idx], dtype=str),
+        "hvg_ids": np.asarray([g_ids[int(i)] for i in hvg_idx], dtype=str),
+        "impute_mean": np.zeros(hvg_idx.size, dtype=np.float64),
+        "mean": ref_mean,
+        "components": comps,
+        "n_features": int(Z.shape[1]),
+    }
+    return Z, pbx_ref
+
+
 def fit_pbx_counts_pca(
     C: Any,
     gene_names: Sequence[str],
@@ -705,10 +978,13 @@ def fit_pbx_counts_pca(
     file_id: str = "",
     max_hvgs: int = _PBX_MAX_HVGS,
     n_pcs: int = _PBX_MAX_PCS,
+    _allow_stream: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Deterministic log-norm + HVG + PCA (or NaN-imputed HVG + PCA for float/proteomics) on sparse counts."""
     from scipy import sparse
 
+    if _allow_stream and (_is_backed_matrix(C) or (hasattr(C, "shape") and int(C.shape[0]) * min(int(max_hvgs), int(C.shape[1])) > 16_000_000)):
+        return fit_streamed_counts_pca(C, gene_names, gene_ids, file_id=file_id, max_hvgs=max_hvgs, n_pcs=n_pcs)
     csr = C.tocsr().copy() if sparse.issparse(C) else sparse.csr_matrix(np.asarray(C, dtype=np.float32))
     csr = csr.astype(np.float32, copy=False)
     n_cells, n_genes = csr.shape
@@ -760,10 +1036,9 @@ def fit_pbx_counts_pca(
         hvg_idx = np.sort(order[:n_hvg])
         M = csr[:, hvg_idx].toarray().astype(np.float64, copy=False)
         impute_mean = obs_mean[hvg_idx]
-        bad = ~np.isfinite(M)
-        if bad.any():
-            rows_b, cols_b = np.where(bad)
-            M[rows_b, cols_b] = impute_mean[cols_b]
+        if not np.isfinite(M).all():
+            bad_i, bad_j = np.where(~np.isfinite(M))
+            M[bad_i, bad_j] = impute_mean[bad_j]
 
     Z, ref_mean, comps = _deterministic_pca_fit(M, n_pcs=n_pcs)
     pbx_ref = {
@@ -811,36 +1086,27 @@ def _align_pbx_columns(
 
     q_ids_synth = bool(q_id_list) and all(g == f"gene_{i}" for i, g in enumerate(q_id_list))
     r_ids_synth = bool(r_id_list) and all(g == f"gene_{i}" for i, g in enumerate(r_id_list))
-    if (
-        q_id_list and r_id_list and not q_ids_synth and not r_ids_synth
-        and len(set(q_id_list)) == len(q_id_list) and len(set(r_id_list)) == len(r_id_list)
-    ):
-        id_map = {gid: idx for idx, gid in enumerate(q_id_list)}
-        id_cols = [id_map.get(gid, -1) for gid in r_id_list]
+    def _match_occurrences(q_list: list[str], r_list: list[str]) -> list[int]:
+        occ_map: dict[str, list[int]] = {}
+        for idx, key in enumerate(q_list):
+            occ_map.setdefault(key, []).append(idx)
+        seen_cnt: dict[str, int] = {}
+        matched: list[int] = []
+        for key in r_list:
+            occ = occ_map.get(key)
+            k = seen_cnt.get(key, 0)
+            seen_cnt[key] = k + 1
+            matched.append(occ[k] if (occ is not None and k < len(occ)) else -1)
+        return matched
+
+    if q_id_list and r_id_list and not q_ids_synth and not r_ids_synth:
+        id_cols = _match_occurrences(q_id_list, r_id_list)
         if any(c >= 0 for c in id_cols):
             return id_cols
 
-    name_occ: dict[str, list[int]] = {}
-    for idx, nm in enumerate(q_nm_list):
-        name_occ.setdefault(nm, []).append(idx)
-    seen_cnt: dict[str, int] = {}
-    cols: list[int] = []
-    for nm in r_nm_list:
-        occ = name_occ.get(nm)
-        k = seen_cnt.get(nm, 0)
-        seen_cnt[nm] = k + 1
-        cols.append(occ[k] if (occ is not None and k < len(occ)) else (occ[0] if occ else -1))
+    cols = _match_occurrences(q_nm_list, r_nm_list)
     if any(c >= 0 for c in cols):
         return cols
-
-    if not q_ids_synth and not r_ids_synth:
-        id_occ: dict[str, int] = {}
-        for idx, gid in enumerate(q_id_list):
-            if gid not in id_occ:
-                id_occ[gid] = idx
-        cols = [id_occ.get(gid, -1) for gid in r_id_list]
-        if any(c >= 0 for c in cols):
-            return cols
     raise ValueError(
         "Cannot transfer across .pbx files: 0 reference features matched in query .pbx "
         "(checked gene_ids and gene_names)."
@@ -1058,9 +1324,9 @@ def load_pbx_matrix_with_ref(
             impute_raw = np.zeros(M.shape[1], dtype=np.float64)
             for j in range(M.shape[1]):
                 fm = np.isfinite(M[:, j])
-                mu_j = float(M[fm, j].mean()) if fm.any() else 0.0
-                impute_raw[j] = mu_j
-                M[~fm, j] = mu_j
+                impute_raw[j] = float(M[fm, j].mean()) if fm.any() else 0.0
+            bad_i, bad_j = np.where(~np.isfinite(M))
+            M[bad_i, bad_j] = impute_raw[bad_j]
             from scipy import sparse
 
             C = sparse.csr_matrix(M.astype(np.float32))

@@ -71,6 +71,7 @@ def write_synthetic_pbx(
     meta: dict | None = None,
     cell_types: list[str] | None = None,
     include_held_back: bool = False,
+    extra_cell_columns: dict[str, tuple[str, np.ndarray]] | None = None,
 ) -> Path:
     """Write a spec-compliant PBX1 v1 file with CRC-32 checksums and deflate-raw shards."""
     csr = sparse.csr_matrix(counts, dtype=np.float32)
@@ -116,6 +117,11 @@ def write_synthetic_pbx(
     if include_held_back:
         pt = np.linspace(0.0, 1.0, n_cells, dtype="<f4")
         add_block("cell/pseudotime", [("pseudotime", "f32", [n_cells], _shuffle(pt), "shuffle")], extra={"source": "rheon_v1"})
+    if extra_cell_columns:
+        for col_name, (dt_code, arr) in extra_cell_columns.items():
+            raw_b = arr.tobytes() if dt_code in ("u8", "bool") else _shuffle(arr)
+            flt = None if dt_code in ("u8", "bool") else "shuffle"
+            add_block(f"cell/{col_name}", [(col_name, dt_code, [n_cells], raw_b, flt)])
 
     gn_bytes = "\n".join(gene_names).encode("utf-8")
     add_block("gene/name", [("name", "utf8", [n_genes], gn_bytes, None)])
@@ -1010,3 +1016,21 @@ def test_pbx_v0240_r2_latent_model_refuses_counts_only_anndata(tmp_path):
     assert "X_latent" not in q_ad.obsm and q_ad.n_vars == 8
     with pytest.raises(ValueError, match="no 'X_latent'"):
         ftl.predict(q_ad, ref_model)
+
+def test_pbx_v0260_duplicate_gene_ids_priority_and_deflate_unused_data():
+    """Non-synthetic gene_ids take priority even with duplicates, and deflate rejects trailing garbage after EOF."""
+    import zlib
+    from fissure._pbx import CODEC_DEFLATE, PbxError, _align_pbx_columns, _decompress
+
+    r_ids = ["ENSG0001", "ENSG0001", "ENSG0002", "ENSG0003"]
+    q_ids = ["ENSG0001", "ENSG0001", "ENSG0002", "ENSG0003"]
+    r_nms = ["SHARED", "OLD_A", "OLD_B", "OLD_C"]
+    q_nms = ["SHARED", "NEW_A", "NEW_B", "NEW_C"]
+    assert _align_pbx_columns(q_nms, q_ids, r_nms, r_ids) == [0, 1, 2, 3]
+
+    co = zlib.compressobj(level=6, wbits=-15)
+    raw = b"hello_pbx_payload"
+    valid_stream = co.compress(raw) + co.flush()
+    assert _decompress(valid_stream, CODEC_DEFLATE, len(raw)) == raw
+    with pytest.raises(PbxError, match="exceeds declared raw_size|Corrupt"):
+        _decompress(valid_stream + b"TRAILING_GARBAGE", CODEC_DEFLATE, len(raw))

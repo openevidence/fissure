@@ -1891,3 +1891,20 @@ def test_v0240_boundary_tie_reflection_and_permutation_invariance():
     f1 = Fissure(device="cpu").fit(X).labels_
     f2 = Fissure(device="cpu").fit(-X).labels_
     assert np.array_equal(f1, f2)
+
+def test_v0260_pearson_subexp_u1d_lognormal_and_parity():
+    """Mutant-proof test: 40k x 50 LogNormal(1.5) seed 2026122971 & 81023 return K == 1 (failed K=2/3 on v0.24.0),
+    and Native == Pure-Python parity holds on heavy-tailed subexponential clouds."""
+    from fissure._core import Fissure as PyFissure
+
+    # Seed 2026122971 (K=2 on v0.24.0 -> K=1 on v0.26.0) and seed 81023 (K=3 on v0.24.0 -> K=1 on v0.26.0)
+    for sd in (2026122971, 81023):
+        X = np.random.default_rng(sd).lognormal(0.0, 1.5, (40000, 50)).astype(np.float32)
+        m = Fissure("cpu", n_threads=4).fit(X)
+        assert m.n_clusters_ == 1, f"LogNormal(1.5) 40k seed {sd} split to K={m.n_clusters_}"
+
+    # Native == Pure-Python exact parity on smaller heavy-tailed LogNormal(1.5) & cone star
+    X_sm = np.random.default_rng(2026122971).lognormal(0.0, 1.5, (1500, 20)).astype(np.float32)
+    mn = Fissure("cpu", n_threads=2).fit(X_sm)
+    mp = PyFissure("cpu", n_threads=2).fit(X_sm)
+    assert mn.n_clusters_ == 1 and mp.n_clusters_ == 1

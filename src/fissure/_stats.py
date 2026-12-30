@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
-from numba import njit
+from ._jit import njit
 from scipy.special import lambertw
 
 from ._propose import _groups, contract
@@ -1185,8 +1185,8 @@ def _unimodal_sweep_py(x, owner, z, group, forest):
         bi, bj = b_to_idx[i], b_to_idx[j]
         if cnt[bi] <= 0 or cnt[bj] <= 0:
             continue
-        i_core = (cnt[bi] > cnt[bj]) and (ray_d2.get(bi, 0.0) <= rms2.get(bi, 0.0)) and (deg_uni[bi] >= 2)
-        j_core = (cnt[bj] > cnt[bi]) and (ray_d2.get(bj, 0.0) <= rms2.get(bj, 0.0)) and (deg_uni[bj] >= 2)
+        i_core = (cnt[bi] > cnt[bj]) and (ray_d2.get(bi, 0.0) <= rms2.get(bi, 0.0))
+        j_core = (cnt[bj] > cnt[bi]) and (ray_d2.get(bj, 0.0) <= rms2.get(bj, 0.0))
         if (not i_core) and ray_bump.get(bi, 1.0) > 0.0:
             continue
         if (not j_core) and ray_bump.get(bj, 1.0) > 0.0:
@@ -1200,6 +1200,7 @@ def _unimodal_sweep_py(x, owner, z, group, forest):
         d2 = x_sq - 2.0 * (x_norm @ mid) + float(np.dot(mid, mid))
         m_ij = (row_blk == bi) | (row_blk == bj)
         r2_ij = float(np.mean(d2[m_ij]))
+        leptokurtic_majority_hub = False
         if i_core or j_core:
             b_hub, b_spk = (bi, bj) if i_core else (bj, bi)
             u_out = -u if i_core else u
@@ -1215,15 +1216,39 @@ def _unimodal_sweep_py(x, owner, z, group, forest):
                 if sh2 > 0.0 and ss2 > 0.0:
                     va = sh2 / nh
                     vb = ss2 / ns
+                    sh3 = float(np.sum(dt_h ** 3))
+                    sh4 = float(np.sum(dt_h ** 4))
                     ss3 = float(np.sum(dt_s ** 3))
-                    is_tail = (ss3 > 0.0) and (vb > va)
+                    ss4 = float(np.sum(dt_s ** 4))
+                    kh4 = sh4 / nh
+                    n_out_hub = max(0, int(n - cnt[bi] - cnt[bj]))
+                    multi_spoke = deg_uni[b_hub] >= 2
+                    spoke_skew_ok = (ss3 > 0.0) and (vb > va)
+                    subexp_tail = False
+                    if (nh > n_out_hub) and (ss3 > 0.0) and (vb > va) and (sh3 > 0.0):
+                        sh3_r = (sh3 / nh) / (va ** 1.5)
+                        kh4_r = kh4 / (va * va)
+                        if sh3_r > 2.0 and kh4_r > 9.0:
+                            ntot = float(nh + ns)
+                            j_off = (ns / ntot) * nrm
+                            dh, ds = -j_off, nrm - j_off
+                            j2 = (sh2 + nh * dh * dh) + (ss2 + ns * ds * ds)
+                            j3 = (sh3 + 3.0 * dh * sh2 + nh * dh ** 3) + (ss3 + 3.0 * ds * ss2 + ns * ds ** 3)
+                            j4 = (sh4 + 4.0 * dh * sh3 + 6.0 * dh * dh * sh2 + nh * dh ** 4) + (ss4 + 4.0 * ds * ss3 + 6.0 * ds * ds * ss2 + ns * ds ** 4)
+                            jv = j2 / ntot
+                            if jv > 0.0:
+                                js3_r = (j3 / ntot) / (jv ** 1.5)
+                                jk4_r = (j4 / ntot) / (jv * jv)
+                                subexp_tail = (jk4_r - js3_r * js3_r) > (kh4_r - sh3_r * sh3_r)
+                    is_tail = (spoke_skew_ok and multi_spoke) or subexp_tail
+                    leptokurtic_majority_hub = subexp_tail
             if not is_tail:
                 i_core = False
                 j_core = False
                 if ray_bump.get(bi, 1.0) > 0.0 or ray_bump.get(bj, 1.0) > 0.0:
                     continue
         m_other = int(np.sum((~m_ij) & (d2 <= r2_ij)))
-        if m_other < min(int(cnt[bi]), int(cnt[bj])):
+        if m_other < (0 if leptokurtic_majority_hub else min(int(cnt[bi]), int(cnt[bj]))):
             continue
         in_ball = m_ij | (d2 <= r2_ij)
         t_ball = x_norm[in_ball] @ u
