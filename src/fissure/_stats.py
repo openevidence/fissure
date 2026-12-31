@@ -404,6 +404,7 @@ class _Frame:
         kept = variance / (variance + directional * self.power)
         own, other = self.home[list(left.members)], self.home[list(right.members)]
         increment = second = 0.0
+        added = np.zeros(len(kept))
         if own[0] == other[0]:
             # Pieces of one group: orthogonal to all motions between groups.
             along_axes = self.axes @ delta
@@ -424,9 +425,17 @@ class _Frame:
             energy = (len(contrast) - 1) * (weights @ ratio) / denominator
             increment = (weights @ (kept * loss)) / denominator
             second = (weights @ (kept**2 * loss)) / denominator
+            added = projection * np.sqrt(kept * loss / denominator)
         untouched = d - len(kept)
         dimension = untouched + kept.sum() + increment
         fisher = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
+        if not untouched:
+            # What the motions between groups have in every direction alike is no surface that groups lie on.
+            explained, turn = np.linalg.eigh(np.diag(kept) + np.outer(added, added))
+            if explained[-1] < 1.0:
+                explained = 1.0 / (1.0 / explained - 1.0 / explained[-1] + 1.0)
+                energy = mass * float(explained @ (turn.T @ (self.axes @ delta)) ** 2) / variance
+                dimension, fisher = explained.sum(), 0.5 * explained @ explained
         # The displacement first makes up for the variance missing along its line.
         lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
         excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)

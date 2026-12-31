@@ -281,7 +281,7 @@ For a pair with $m=ab/(a+b)$ let $c$ be the unit contrast with $Y^Tc=y=\sqrt m\,
 
 $$
 W=S_A+S_B+\frac{2s_0}dI,\quad v=\frac{\mathrm{tr}W}{(a+b)r},\quad \alpha_0=\frac{(\mathrm{tr}W)^2}{d\,\mathrm{tr}(W^2)},\quad
-C=(1-\alpha_0)\frac{Y^T(I-cc^T)Y}{K-1},\quad A=v(vI+C)^{-1},
+C=(1-\alpha_0)\frac{Y^T(I-cc^T)Y}{K-1},\quad A=v\left(vI+C-\lambda_{\min}(C)I\right)^{-1},
 $$
 
 $\alpha_0$ is the share of the squared scatter along the identity. Only the rest can be explained by the motion of other centres. Under $vI$, $\mathbb E[y^TAy/v]=\mathrm{tr}A$. A line along which the blocks have less than their share of variance, $\mathrm{lack}=\max(0,1-\hat\Delta^TW\hat\Delta/((a+b)v))$, first makes up for that. With the excess $x=\max(0,(y^TAy/v-(a+b)\,\mathrm{lack})/\mathrm{tr}A-1)$ and the information $\tfrac12\mathrm{tr}(A^2)$, the profiled likelihoods of a common scale and of a scale $1+x$ of its own differ by
@@ -292,6 +292,8 @@ $$
 $$
 
 The binomial is the code length of the assignment of the rows. A thin singular decomposition of $Y$ gives $\mathrm{tr}A$, $\mathrm{tr}(A^2)$ and $y^TAy$ in the span of the motions without a new inverse for each pair.
+
+$C$ makes a displacement less surprising because groups that lie on a common surface move along it. A surface leaves directions free. With more groups than dimensions $C$ has full rank, and what it has in every direction alike is no surface. Only the rest, $C-\lambda_{\min}(C)I$, explains a displacement. If $C$ leaves any direction free, $\lambda_{\min}(C)=0$ and nothing changes. $A$ stays a diagonal matrix plus one of rank one, so the least eigenvalue is the root of one scalar equation. The distance of that root to the nearest entry is solved for, which keeps every difference exact at any scale.
 
 **Pieces first.** Merging runs twice. In the first run the pieces of one coarse group meet, in the frame of the coarse groups. The displacement of two pieces of one group is orthogonal to all motions between groups, so nothing has to be removed from $Y$. The pieces themselves would make a poor frame: the sampling noise of many small blocks fills every direction and explains any displacement. In the second run what is left meets in its own frame.
 
@@ -328,7 +330,7 @@ c_i\left(\frac{\rho_q}{d_i}\right)^2
 \exp\left[-\frac12\left(\frac{d_i^2-\rho_q^2}{s_q}+\frac{(d_i^2-\rho_i^2)_+}{s_i}\right)\right].
 $$
 
-At zero distance the ratio is one on exact matches and zero elsewhere. Sum by fitted label and normalize. The novelty score is $\sqrt{\sum_i d_i^2/\sum_i(\rho_i^2+s_i)}$. A confidence is the maximum leaf vote, not a calibrated probability. `predict(..., n_clusters=k)` maps the winning leaf through the same tree as `cut(k)`; beyond $K_{\rm fit}$ it sums the votes over the finer groups. A training row need not be its own nearest site after compression.
+At zero distance the ratio is one on exact matches and zero elsewhere. Sum by fitted label and normalize. The novelty score is $\sqrt{\sum_i d_i^2/\sum_i(\rho_i^2+s_i)}$. A confidence is the maximum leaf vote, not a calibrated probability. `predict(..., n_clusters=k)` maps the winning leaf through the same tree as `cut(k)`; beyond $K_{\rm fit}$ it sums the votes over the finer groups. Where groups were fitted on their own, a leaf gets the share $w_g$ of its group times its vote inside the group. That is at most $w_g$, and one of the $k_g$ leaves gets at least $w_g/k_g$. `predict` therefore searches a group only while $w_g$ is not below the largest vote known so far or $\max_h w_h/k_h$. The label is the same as from all votes. A training row need not be its own nearest site after compression.
 
 [The AnnData interface](src/fissure/tl.py) saves the fitted reference itself. A reader for older files reconstructs the previous ordering when the coordinates were not stored.
 
@@ -373,6 +375,7 @@ When the full-dimensional first look leaves a connected table unsplit ($K_{\math
 4. **Full-dimensional places with denoised view contacts (`Group.parts`, `Passage`, and view `HY` sweep):** Rows are projected into these directions leaving each row out of its own site center (`own * less`), clustered on the denoised view graph while retaining full-dimensional centroids, spreads, and innovation (`_Seen`), and verified back on the full-dimensional contact graph with a `Passage` geometric contact filter (`Passage.between`) plus an intact-block velocity-clock (`HY`) exit sweep run before greedy pairwise merges so unequal-variance orthogonal products collapse cleanly while true low-dimensional mixtures and rare subpopulations survive.
 
 5. **Intra-component grain floor (`src/fissure/_parts.py`):** Within a connected component, recursive sub-groups pass sibling group summaries (`elsewhere`) into `grain(own, others)`, which sets a midpoint merge floor ($0.5$ times the weighted squared separation to sibling groups, sibling of the $0.25$ level factor) so fine second-look splits remain proportional to intra-component scale. As a fast enclosing-grain raw-piece pruning step, when all raw pieces of a single full-dimensional group already collapse into one block under `meet()` at that enclosing `grain()` floor, the completed-view pass is skipped before constructing its half-split or view graphs (an approximate pruning that matches the unpruned fit identically on all 26 real single-cell benchmark atlases, while trading 1/15 seeds on a synthetic 50D 5-rare 0.5% Gaussian mixture when raw pieces collapse before view projection). Disconnected components remain strictly direct-sum independent (`others = ()`).
+   A table whose genes were each shuffled on their own is not a table without groups. If a few genes that are on in some cells and off in others carry most of the variance, their combinations are separate clouds, and the look can report them: 13 of 15 shuffles of a mouse cortex table without scaled genes are split, and none with scaled genes. We tried a rule that turns down groups lying on such a grid. It cured these tables but hid real pairs of switches elsewhere, so it is not part of the method.
 6. **Boundary-row ballot on packed megascale fits (`csrc/ballot.hpp`):** When Voronoi packing collapses many rows onto a single site ($N > 65{,}536$) and a site touches neighbors from more than one final group, each row on a mixed boundary site votes among its $k$ nearest sites using the inductive kernel weight while leaving itself out of its own site mean (scaling its own-site distance by $m/(m-1)$ and mass by $m-1$) and adopts the nearest site carrying the winning group, updating final leaf masses (`_leaf_mass_`) and hierarchy summaries to exact post-ballot row counts. If all rows of a proposed group would leave it, they stay.
 
 ## What a benchmark cannot prove

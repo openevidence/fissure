@@ -18,7 +18,7 @@ FISSURE (`fissure-cluster`) replaces resolution-parameter clustering tools such 
 - **No tuning knobs:** You never need to sweep a resolution parameter, a neighborhood size, or a cluster count.
 - **Calibrated null rejection:** Homogeneous clouds, smooth trajectories, heavy-tailed noise, and depth-only count tables almost always return one cluster instead of splitting into false groups.
 - **Rare groups and hierarchy in one fit:** FISSURE separates rare subpopulations alongside large clusters without breaking up the big group, and `cut(k)` reads out coarser levels from the same hierarchy.
-- **Scales to 150M points on one GPU:** Native C++ and CUDA kernels cluster 10M points in 48 seconds and 150M points in under 15 minutes using under 7 GiB of host memory, stream backed raw-count `.h5ad` files out-of-core, and include a pure-Python fallback.
+- **Scales to 150M points on one GPU:** Native C++ and CUDA kernels cluster 10M points in 47 seconds and 150M points in under 15 minutes using under 7 GiB of host memory, stream backed raw-count `.h5ad` files out-of-core, and include a pure-Python fallback.
 - **Online assignment and novelty detection:** `predict()` and `predict_proba()` map unseen points onto fitted clusters and flag genuinely novel cell types that were not present during fitting.
 
 ![FISSURE scaling, memory, and online transfer](docs/fig2_scaling_and_stability.png)
@@ -55,7 +55,7 @@ reloaded = Fissure.load("model.npz")
 ```python
 import fissure.tl as ftl
 
-ftl.fissure(adata)                                    # auto-picks X_ventris, X_scVI, or X_pca
+ftl.fissure(adata)                                    # auto-picks X_ventris, X_scVI, X_meniscus, or X_pca
 ftl.fissure(adata, obsp="connectivities")             # cluster a BBKNN or WNN affinity graph
 ftl.fissure(adata, restrict_to=("fissure", ["0"]))    # subcluster one group in place
 ftl.cut(adata, n_clusters=8)                          # slice a coarser cut without refitting
@@ -90,7 +90,8 @@ FISSURE builds an adaptive, reversible contact graph scaled to each point's loca
 - **Large memory-mapped tables:** When clustering 100M or more rows on one GPU, temporary spill files are written inside `TMPDIR` and removed on exit.
 - **Neighbor graphs of a single cloud:** `fit_graph` and `obsp=` can split one low-dimensional cloud into several groups, because its neighbor graph has smooth modes of its own. When you have coordinates, cluster those.
 - **Very small groups in very large ones:** A group is looked at with at most 65,536 sites, so a few dozen points inside one group of several hundred thousand can stay hidden.
-- **Genes that are on or off:** In count data where one highly expressed gene is off in part of a cell type by chance, the principal components can show two separate clouds, and FISSURE can report both. This gets more common with more cells per type.
+- **Groups of about 20 cells in coordinates of few dimensions:** In coordinates of 7 or 8 dimensions, such as those of Meniscus, groups of about 50 cells are mostly found and groups of about 20 often missed. In 50 principal components, compact groups of 20 cells are mostly found.
+- **Genes that are on or off:** In count data where one highly expressed gene is off in part of a cell type by chance, the principal components can show two separate clouds, and FISSURE can report both. This gets more common with more cells per type. For the same reason, a table whose genes were each shuffled on their own is not free of groups when a few such genes dominate it: without scaling the genes, 13 of 15 shuffles of a mouse cortex dataset are split; with scaling, none. This is more than the 6 of 15 that Figure 1B shows for v0.16.0.
 - **Many close groups in high dimensions:** When a dozen groups lie about 4.5 standard deviations from one large group in 50 dimensions, FISSURE can still report too few of them. Dozens of clusters at identical distances from each other can also be under-split.
 - **Internal analytical constants:** FISSURE exposes zero user-facing clustering parameters, though a few internal dimensionless constants remain and are listed in [METHOD.md](METHOD.md).
 
@@ -107,7 +108,7 @@ If you use FISSURE in published work, please cite [CITATION.cff](CITATION.cff):
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {FISSURE: Zero-tuning, GPU-accelerated hierarchical clustering with calibrated null rejection},
   year    = {2026},
-  version = {0.28.0},
+  version = {0.29.0},
   url     = {https://github.com/openevidence/fissure},
   note    = {Corresponding author: OpenEvidence}
 }

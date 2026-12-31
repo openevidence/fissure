@@ -12,13 +12,16 @@ from . import _BACKEND, Fissure
 from ._pbx import (
     _PBX_PCA_DIM_THRESHOLD,
     check_pbx_latent_compatibility,
+    counts_of,
     fit_pbx_counts_pca,
     is_pbx_source,
     read_pbx,
     read_pbx_identity,
     align_pbx_counts_raw,
     in_gene_order,
+    is_logged,
     transform_pbx_counts_pca,
+    values_of,
 )
 from ._provenance import build_provenance
 
@@ -277,12 +280,7 @@ def _depth_association(model: Fissure, lib: np.ndarray, source: str) -> dict:
 
 def _is_count_table(mat: Any) -> bool:
     """Whether every value is a non-negative whole number, read in slabs up to the first one that is not."""
-    held = getattr(mat, "data", None) if hasattr(mat, "tocsr") and hasattr(mat, "nnz") else None
-    if isinstance(held, np.ndarray):
-        mat = held[:, None]
-    for start in range(0, mat.shape[0], 4096 if held is None else 1 << 20):
-        part = mat[start : start + (4096 if held is None else 1 << 20)]
-        part = part.data if hasattr(part, "tocsr") else np.asarray(part)
+    for part in values_of(mat):
         if part.size and not (np.isfinite(part).all() and part.min() >= 0 and np.array_equal(part, np.trunc(part))):
             return False
     return True
@@ -303,7 +301,7 @@ def _reads_counts(adata: Any, use_rep: Optional[str]) -> bool:
 def _counts_pca(adata: Any):
     """Principal components of the genes of ``adata.X``, and what it takes to place other cells among them."""
     ids = [str(v) for v in adata.var_names]
-    return fit_pbx_counts_pca(adata.X, list(adata.var["gene_name"].astype(str)) if "gene_name" in adata.var else ids, ids)
+    return fit_pbx_counts_pca(counts_of(adata), list(adata.var["gene_name"].astype(str)) if "gene_name" in adata.var else ids, ids)
 
 
 def _is_backed_readonly(adata: Any) -> bool:
@@ -813,6 +811,35 @@ def _reconstruct_predictor(ref: Any, key_ref: str, device: str = "auto") -> Fiss
     return model
 
 
+def check_components(new: Any, ref: Any, values: np.ndarray) -> None:
+    """Refuse principal components that the new cells computed for themselves.
+
+    They have the name of the reference's but other axes. ``varm["PCs"]`` tells
+    where both tables have it. It can be left over from before the cells were
+    projected onto the reference: their own components have a mean of zero,
+    which projected cells miss by about a standard error.
+    """
+    if "PCs" not in new.varm or "PCs" not in ref.varm:
+        return
+    genes, at_new, at_ref = np.intersect1d(np.asarray(new.var_names, str), np.asarray(ref.var_names, str), return_indices=True)
+    values = np.asarray(values, np.float64)
+    if not len(genes) or len(values) < 2:
+        return
+    own, theirs = np.asarray(new.varm["PCs"]), np.asarray(ref.varm["PCs"])
+    k = min(own.shape[1], theirs.shape[1], values.shape[1])
+    own, theirs = own[at_new, :k], theirs[at_ref, :k]
+    rounding = float(np.sqrt(np.finfo(np.float32).eps))
+    if np.abs(own - theirs).max() <= rounding * np.abs(theirs).max():
+        return
+    variance = values.var(axis=0)
+    varies = variance > 0.0
+    if varies.any() and np.mean(len(values) * values.mean(axis=0)[varies] ** 2 / variance[varies]) <= rounding:
+        raise ValueError(
+            "The new cells have principal components of their own: varm['PCs'] differs from the reference's. "
+            "Project them onto the reference first, for example with scanpy.tl.ingest(new, ref, embedding_method='pca')."
+        )
+
+
 def predict(
     adata_new: Any,
     ref: Any,
@@ -867,7 +894,7 @@ def predict(
         or str(ref_pbx.get("rep", "")) == "counts_raw"
         or str(ref_pbx.get("rep", "")) == "counts_pca"
         # Components that the query made from its own counts have the same name but other axes.
-        and (source.get("use_rep") not in target.obsm or target.X is not None and _is_count_table(target.X))
+        and (source.get("use_rep") not in target.obsm or target.X is not None and (_is_count_table(target.X) or is_logged(target)))
     ):
         rrep = str(ref_pbx.get("rep", ""))
         if rrep == "latent":
@@ -878,7 +905,7 @@ def predict(
         elif rrep == "counts_pca":
             g_names = list(target.var["gene_name"].astype(str)) if "gene_name" in target.var else [str(v) for v in target.var_names]
             g_ids = [str(v) for v in target.var_names]
-            X_new = transform_pbx_counts_pca(target.X, g_names, g_ids, ref_pbx, query_file_id=q_file_id)
+            X_new = transform_pbx_counts_pca(target.X if from_pbx else counts_of(target, ref_pbx), g_names, g_ids, ref_pbx, query_file_id=q_file_id)
             name = "X_counts_pca" if source.get("use_rep") == "X_counts_pca" else "X_pca"
             if name not in target.obsm:
                 target.obsm[name] = X_new
@@ -892,6 +919,8 @@ def predict(
         X_new = _extract_matrix(target, source)
         if not isinstance(ref, Fissure) and use_rep is None and ("layer" in source or source.get("use_rep") == "X"):
             X_new = in_gene_order(X_new, target.var_names, ref.var_names)
+        if not isinstance(ref, Fissure) and source.get("use_rep") == ref.uns[key_ref]["params"].get("use_rep") == "X_pca":
+            check_components(target, ref, X_new)
     pred, conf, novelty, n_cats = model._transfer_cut(X_new, n_clusters)
     target.obs[key_added] = _categorical(pred, n_cats)
     target.obs[f"{key_added}_confidence"] = conf.astype(np.float32)

@@ -16,8 +16,10 @@ from ._pbx import (
     PbxReader,
     align_pbx_counts_raw,
     check_pbx_latent_compatibility,
+    counts_of,
     fit_pbx_counts_pca,
     in_gene_order,
+    is_logged,
     is_pbx_source,
     load_pbx_matrix_with_ref,
     transform_pbx_counts_pca,
@@ -56,7 +58,7 @@ def _placed(adata: Any, spec: dict[str, Any]):
             raise ValueError(f"The query lacks {lacks} of the {len(spec['gene_ids'])} genes of the reference.")
         return in_gene_order(adata.X, ids, spec["gene_ids"])
     place = transform_pbx_counts_pca if spec["rep"] == "counts_pca" else align_pbx_counts_raw
-    return place(adata.X, *_gene_keys(adata), spec, query_file_id=file_id)
+    return place(counts_of(adata, spec) if place is transform_pbx_counts_pca else adata.X, *_gene_keys(adata), spec, query_file_id=file_id)
 
 
 def _fitted_spec(adata: Any, name: str) -> Optional[dict[str, Any]]:
@@ -78,8 +80,8 @@ def _fitted_spec(adata: Any, name: str) -> Optional[dict[str, Any]]:
         if _row_hash_matrix(held)[1] == str(fit.get("provenance", {}).get("input_sha256", "")):
             return spec
         # Some of the cells that were fitted: their counts tell.
-        if held.shape[1] == int(spec["n_features"]) and len(held) and adata.X is not None and _is_count_table(adata.X):
-            again = transform_pbx_counts_pca(adata.X[:64], *_gene_keys(adata), spec)
+        if held.shape[1] == int(spec["n_features"]) and len(held) and adata.X is not None and (_is_count_table(adata.X) or is_logged(adata)):
+            again = transform_pbx_counts_pca(counts_of(adata, spec)[:64], *_gene_keys(adata), spec)
             if np.allclose(again, held[:64], rtol=0.0, atol=1e-3 * float(np.abs(held[:64]).max())):
                 return spec
     names, ids = _gene_keys(adata)
@@ -102,12 +104,29 @@ def _select_anndata_matrix(adata: Any, rep: str, spec: Optional[dict[str, Any]] 
         if "X_latent" in adata.obsm and ("pbx" in adata.uns or "panbiota" in adata.uns):
             return adata.obsm["X_latent"], _fitted_spec(adata, "X_latent")
     if rep in ("auto", "counts") and adata.n_vars > _PBX_PCA_DIM_THRESHOLD and adata.n_obs > 2:
-        return fit_pbx_counts_pca(adata.X, *_gene_keys(adata))
+        return fit_pbx_counts_pca(counts_of(adata), *_gene_keys(adata))
     if rep in ("auto", "counts", "X"):
         return adata.X, _fitted_spec(adata, "X")
     if rep in adata.obsm:
         return adata.obsm[rep], _fitted_spec(adata, rep)
     raise KeyError(f"Representation {rep!r} not found in AnnData.")
+
+
+def _check_components(new: str, ref: str, rep: str) -> None:
+    """Refuse components that the new cells computed for themselves, where both files are clustered on theirs."""
+    if not (new.lower().endswith(".h5ad") and ref.lower().endswith(".h5ad")):
+        return
+    import anndata as ad
+
+    from .tl import check_components
+
+    tables = [ad.read_h5ad(path, backed="r") for path in (new, ref)]
+    try:
+        if all((next((c for c in _AUTO_REPS if c in t.obsm), None) if rep == "auto" else rep) == "X_pca" and "X_pca" in t.obsm for t in tables):
+            check_components(*tables, tables[0].obsm["X_pca"])
+    finally:
+        for table in tables:
+            table.file.close()
 
 
 def _load_cli_input(
@@ -305,6 +324,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.predict_ref is not None:
         X_ref, _, ref_spec, _ = _load_cli_input(args.predict_ref, rep=args.rep)
+        if ref_spec is None:
+            _check_components(args.input, args.predict_ref, args.rep)
         X, barcodes, _, adata = _load_cli_input(args.input, rep=args.rep, pbx_ref=ref_spec)
         model = Fissure(device=args.device, n_threads=args.threads).fit(X_ref)
         probs, novelty = model.predict_proba(X)

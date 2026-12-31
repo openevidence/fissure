@@ -962,3 +962,150 @@ def test_a_dense_table_on_disk_is_read_a_few_rows_at_a_time(tmp_path):
 
     old = Old("csr")
     assert rows_of(old) is old and sparse.issparse(rows_of(Old("csc")))
+
+
+def _own_components(table):
+    """The table with principal components as scanpy writes them."""
+    values = np.log1p(table.X.toarray() / table.X.sum(axis=1) * 1e4)
+    values = np.asarray(values - values.mean(axis=0))
+    u, s, vt = np.linalg.svd(values, full_matrices=False)
+    table.obsm["X_pca"], table.varm["PCs"] = (u * s)[:, :20].astype(np.float32), vt[:20].T
+    table.X = table.X * 0.5  # no counts any more
+    return table
+
+
+@pytest.mark.parametrize("interface", ["function", "command line"])
+@pytest.mark.parametrize("case", ["own", "own, other gene order", "projected", "projected, old axes left", "part of the reference", "no axes"])
+def test_components_of_two_tables_are_not_mixed(tmp_path, interface, case):
+    """Two tables that each computed components have the same name for different axes."""
+    from fissure.__main__ import main
+
+    reference, query = _own_components(_three_types(0, 360)), _own_components(_three_types(6, 240))
+    if case == "own, other gene order":
+        query = query[:, ::-1].copy()
+    elif case.startswith("projected"):
+        counts = _three_types(6, 240).X
+        fitted = _three_types(0, 360).X
+        centre = np.log1p(fitted.toarray() / fitted.sum(axis=1) * 1e4).mean(axis=0)
+        query.obsm["X_pca"] = np.asarray((np.log1p(counts.toarray() / counts.sum(axis=1) * 1e4) - centre) @ reference.varm["PCs"], np.float32)
+        if case == "projected":
+            query.varm["PCs"] = reference.varm["PCs"].copy()
+    elif case == "part of the reference":
+        query = reference[::3].copy()
+    elif case == "no axes":
+        del query.varm["PCs"]
+    tl.fissure(reference, device="cpu")
+
+    def place():
+        if interface == "function":
+            tl.predict(query, reference, device="cpu")
+            return query.obs["fissure"].astype(int).to_numpy()
+        for name, table in (("reference", reference), ("query", query)):
+            table.write_h5ad(tmp_path / f"{name}.h5ad")
+        main([str(tmp_path / "query.h5ad"), "--predict-ref", str(tmp_path / "reference.h5ad"), "-o", str(tmp_path / "out.npy"), "--device", "cpu"])
+        return np.load(tmp_path / "out.npy")
+
+    if case.startswith("own"):
+        with pytest.raises(ValueError, match="components of their own"):
+            place()
+        return
+    found = place()
+    if case != "no axes":  # nothing tells there
+        name = dict(zip(reference.obs["type"], reference.obs["fissure"].astype(int)))
+        np.testing.assert_array_equal(found, [name[t] for t in query.obs["type"]])
+
+
+def _logged(table, base=None):
+    """The table as scanpy's normalize_total and log1p leave it."""
+    out = table.copy()
+    values = out.X.toarray() / out.X.sum(axis=1) * 5000
+    out.X = sparse.csr_matrix((np.log1p(values) / (1.0 if base is None else np.log(base))).astype(np.float32))
+    out.uns["log1p"] = {"base": base}
+    return out
+
+
+@pytest.mark.parametrize("stored", ["memory", "csr", "csc", "dense"])
+@pytest.mark.parametrize("base", [None, 2])
+def test_no_logarithm_is_taken_of_a_logarithm(tmp_path, stored, base):
+    """A table that scanpy marks as logged gives the components that its counts give."""
+    counts = _three_types(0, 360)
+    logged = _logged(counts, base) if stored == "memory" else _stored(_logged(counts, base), stored, tmp_path / "table.h5ad")
+    expected = tl.fissure(counts, device="cpu", copy=True)
+    found = tl.fissure(logged, device="cpu", copy=True)
+    np.testing.assert_allclose(np.abs(found.obsm["X_pca"][:, :2]), np.abs(expected.obsm["X_pca"][:, :2]), atol=1e-3)
+    assert list(found.obs["fissure"]) == list(expected.obs["fissure"])
+
+
+@pytest.mark.parametrize("interface", ["function", "command line"])
+@pytest.mark.parametrize("case", ["both", "reference", "query"])
+def test_counts_and_their_logarithms_are_placed_among_each_other(tmp_path, interface, case):
+    reference, query = _three_types(0, 360), _three_types(6, 360)[::-1].copy()
+    truth = query.obs["type"].astype(int).to_numpy()
+    if case != "query":
+        reference = _logged(reference)
+    if case != "reference":
+        query = _logged(query)
+        query.obsm["X_pca"] = np.random.default_rng(0).normal(size=(query.n_obs, 50)).astype(np.float32)  # axes of its own
+    if interface == "function":
+        tl.fissure(reference, device="cpu")
+        tl.predict(query, reference, device="cpu")
+        found = query.obs["fissure"].astype(int).to_numpy()
+    else:
+        tl.fissure(reference, device="cpu")
+        found = _placed_by_the_command_line(tmp_path, reference, query)
+    name = {t: np.bincount(reference.obs["fissure"].astype(int)[reference.obs["type"] == str(t)]).argmax() for t in range(3)}
+    assert len(set(name.values())) == 3 and [name[t] for t in truth] == found.tolist()
+
+
+def test_other_values_than_logarithms_stay_as_they_are():
+    """The mark outlives what is done to the table next: scaled values, or counts that are put back."""
+    counts = _three_types(0, 360)
+    back = counts.copy()
+    back.uns["log1p"] = {"base": None}
+    assert np.array_equal(tl.fissure(back, device="cpu", copy=True).obsm["X_pca"], tl.fissure(counts, device="cpu", copy=True).obsm["X_pca"])
+    scaled, bare = _logged(counts), _logged(counts)
+    scaled.X = (scaled.X.toarray() - scaled.X.toarray().mean(axis=0)).astype(np.float32)
+    bare.X = scaled.X.copy()
+    del bare.uns["log1p"]
+    assert np.array_equal(tl.fissure(scaled, device="cpu", copy=True).obsm["X_pca"], tl.fissure(bare, device="cpu", copy=True).obsm["X_pca"])
+
+
+@pytest.mark.parametrize("stored", ["memory", "csr"])
+def test_logged_cells_get_the_coordinates_of_their_counts(tmp_path, stored):
+    """The right group is not enough: cells that were logged twice can still lie nearest to it."""
+    from fissure.__main__ import _fitted_spec, _select_anndata_matrix
+    from fissure._pbx import counts_of
+
+    def kept(table, name):
+        return table if stored == "memory" else _stored(table, stored, tmp_path / name)
+
+    reference, counts = _three_types(0, 360), _three_types(6, 360)
+    logged = _logged(counts)
+    of_reference, spec = _select_anndata_matrix(kept(_logged(reference), "reference.h5ad"), "auto")
+    np.testing.assert_allclose(of_reference[:, :2], _select_anndata_matrix(reference, "auto")[0][:, :2], atol=1e-3)
+    expected = _select_anndata_matrix(counts, "auto", spec)[0]
+    np.testing.assert_allclose(_select_anndata_matrix(kept(logged, "query.h5ad"), "auto", spec)[0], expected, atol=1e-3)
+
+    tl.fissure(reference, device="cpu")
+    of_counts, of_logs = tl.predict(counts, reference, device="cpu", copy=True), tl.predict(kept(logged, "new.h5ad"), reference, device="cpu", copy=True)
+    np.testing.assert_allclose(of_logs.obsm["X_pca"], of_counts.obsm["X_pca"], atol=1e-3)
+
+    fitted = _logged(_three_types(0, 360))
+    tl.fissure(fitted, device="cpu")
+    assert _fitted_spec(fitted[::3].copy(), "X_pca") is not None  # some of the fitted cells
+    assert counts_of(logged, {"mode": "float_impute"}) is logged.X  # a reference of values that are no counts
+
+
+@pytest.mark.parametrize("interface", ["function", "command line"])
+def test_the_cells_of_the_reference_are_no_strangers(tmp_path, interface):
+    """Their components have a mean of zero, like those of a table of its own, but the axes are the reference's."""
+    reference = _own_components(_three_types(0, 360))
+    tl.fissure(reference, device="cpu")
+    again = reference.copy()
+    del again.uns["fissure"]
+    if interface == "function":
+        tl.predict(again, reference, device="cpu")
+        found = again.obs["fissure"].astype(int).to_numpy()
+    else:
+        found = _placed_by_the_command_line(tmp_path, reference, again)
+    assert np.array_equal(found, reference.obs["fissure"].astype(int))

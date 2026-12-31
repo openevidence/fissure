@@ -92,6 +92,7 @@ def _innovation(x, left, right, others, prior, rank):
     inner = scatter + 2.0 * prior / d * np.eye(d)
     v = inner.trace() / n / rank
     round_share = inner.trace() ** 2 / (d * np.sum(inner**2))
+    others = others - np.linalg.eigvalsh(others)[0] * np.eye(d)  # what all directions have alike is no surface
     precision = np.linalg.inv(v * np.eye(d) + (1.0 - round_share) * others)
     kept = v * precision
     axis = delta / np.linalg.norm(delta)
@@ -126,7 +127,7 @@ def _reach(contacts, volume, size):
     return np.array(out)
 
 
-@pytest.mark.parametrize("seed,k,d,pieces", [(0, 6, 8, 1), (1, 9, 12, 1), (2, 5, 16, 3), (3, 1, 10, 4), (4, 7, 6, 2)])
+@pytest.mark.parametrize("seed,k,d,pieces", [(0, 6, 8, 1), (1, 9, 12, 1), (2, 5, 16, 3), (3, 1, 10, 4), (4, 7, 6, 2), (5, 14, 5, 1), (6, 20, 4, 2)])
 @pytest.mark.parametrize("backend", ["python", "native"])
 def test_innovation_and_frame_match_dense_matrices(backend, seed, k, d, pieces):
     """The frame of groups follows from the moments of their pieces, and what a displacement
@@ -255,3 +256,57 @@ def test_reach_ends_at_a_bridge_of_a_quarter_row(backend):
             assert away == pytest.approx(c * s / (1.0 + c * s), rel=0.02)
         else:
             assert away > 0.95
+
+
+def test_only_what_one_direction_has_beyond_another_explains():
+    """The closed form against eigenvectors."""
+    beyond = _compiled()._beyond
+    rng = np.random.default_rng(8)
+    for k in (1, 2, 5, 40):
+        for scale in (0.0, 1e-12, 0.1, 1.0):
+            for some in (0.5, 1.0):
+                kept, added = rng.uniform(0.05, 1.0, k), rng.normal(size=k) * scale * (rng.uniform(size=k) < some)
+                greatest = np.linalg.eigvalsh(np.diag(kept) + np.outer(added, added))[-1]
+                kept, added = kept / (2.0 * greatest), added / math.sqrt(2.0 * greatest)
+                value, vector = np.linalg.eigh(np.diag(kept) + np.outer(added, added))
+                diagonal, line = beyond(kept, added)
+                expected = vector / (1.0 / value - 1.0 / value[-1] + 1.0) @ vector.T
+                np.testing.assert_allclose(np.diag(diagonal) + np.outer(line, line), expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["python", "native"])
+@pytest.mark.parametrize("seed", [0, 2])
+def test_a_small_wide_group_is_found_among_groups_that_lie_apart_in_every_direction(backend, seed):
+    """Fifty rows next to four thousand. That twelve other groups fill all six dimensions is no reason to join them."""
+    core = _core_of(backend)
+    rng = np.random.default_rng(seed)
+    centre = rng.normal(size=(12, 6))
+    centre *= 15.0 / np.linalg.norm(centre, axis=1, keepdims=True)
+    step = rng.normal(size=6)
+    step *= 6.0 / np.linalg.norm(step)
+    large, small = rng.normal(size=(4000, 6)), step + rng.normal(size=(50, 6)) * np.r_[3.0, np.ones(5)]
+    x = np.vstack([large, small] + [c + rng.normal(size=(300, 6)) for c in centre]).astype(np.float32)
+    found = core("cpu", n_threads=2).fit(x).labels_
+    own = np.bincount(found[4000:4050]).argmax()
+    assert (found[4000:4050] == own).sum() >= 38 and (found == own).sum() <= 70
+
+
+@pytest.mark.parametrize("backend", ["python", "native"])
+@pytest.mark.parametrize("apart", [1e2, 1e5, 1e8])
+def test_groups_at_any_distance_from_each_other_are_told_apart(backend, apart):
+    """More groups than dimensions, so far apart that rounding is all that is left of the noise."""
+    core = _core_of(backend)
+    rng = np.random.default_rng(3)
+    centre = rng.normal(size=(9, 4)) * apart
+    truth = np.repeat(np.arange(9), 60)
+    found = core("cpu", n_threads=2).fit(centre[truth] + rng.normal(size=(540, 4))).labels_
+    assert found.max() == 8 and len(set(zip(truth, found))) == 9
+
+
+def _core_of(backend):
+    if backend == "native":
+        _compiled()
+        from fissure import Fissure
+    else:
+        from fissure._core import Fissure
+    return Fissure

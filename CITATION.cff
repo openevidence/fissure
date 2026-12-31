@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use FISSURE in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "FISSURE: Zero-Tuning Multiscale Statistical-Flow Clustering"
 type: software
-version: "0.28.0"
+version: "0.29.0"
 date-released: "2026-12-30"
 license: MIT
 repository-code: "https://github.com/openevidence/fissure"

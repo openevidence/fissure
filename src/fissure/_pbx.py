@@ -763,6 +763,62 @@ def _stored_by(mat: Any) -> Optional[str]:
     return getattr(mat, "format", None) or getattr(mat, "format_str", None)  # the second name is that of anndata 0.10
 
 
+def values_of(mat: Any) -> Any:
+    """The stored values of a table in memory or on disk, a slab of rows at a time."""
+    held = getattr(mat, "data", None) if hasattr(mat, "tocsr") and hasattr(mat, "nnz") else None
+    if isinstance(held, np.ndarray):
+        mat = held[:, None]
+    size = 4096 if held is None else 1 << 20
+    for start in range(0, mat.shape[0], size):
+        part = mat[start : start + size]
+        yield part.data if hasattr(part, "tocsr") else np.asarray(part)
+
+
+class _Unlogged:
+    """A table on disk whose slabs are read as they were before their logarithm was taken."""
+
+    def __init__(self, mat: Any, base: float):
+        self.mat, self.base, self.shape = mat, base, mat.shape
+        self.format = self.format_str = _stored_by(mat)
+
+    def __getitem__(self, at: Any) -> Any:
+        return _exp(self.mat[at], self.base)
+
+
+def _exp(mat: Any, base: float) -> Any:
+    """The inverse of a logarithm of 1 + x, given the natural logarithm of its base; zeros stay zeros."""
+    if not hasattr(mat, "tocsr"):
+        return np.expm1(np.asarray(mat, dtype=np.float32) * np.float32(base))
+    out = mat.copy()
+    out.data = np.expm1(out.data.astype(np.float32) * np.float32(base))
+    return out
+
+
+def is_logged(adata: Any) -> bool:
+    """Whether scanpy took the logarithm of ``adata.X``, and nothing was done to it, such as scaling, since."""
+    if adata.X is None or "log1p" not in adata.uns:
+        return False
+    fractions = False
+    for part in values_of(adata.X):
+        if part.size:
+            if not np.isfinite(part).all() or part.min() < 0:
+                return False
+            fractions = fractions or not np.array_equal(part, np.trunc(part))
+    return fractions  # whole numbers are counts that were put back
+
+
+def counts_of(adata: Any, spec: Optional[dict[str, Any]] = None) -> Any:
+    """``adata.X`` before its logarithm was taken: the components of counts take it themselves.
+
+    ``spec`` is that of a reference, which may have been made from other values than counts.
+    """
+    if spec is not None and str(spec.get("mode", "")) != "counts_lognorm" or not is_logged(adata):
+        return adata.X
+    base = adata.uns["log1p"].get("base") if hasattr(adata.uns["log1p"], "get") else None
+    base = 1.0 if base is None else float(np.log(float(base)))
+    return _Unlogged(adata.X, base) if _is_backed_matrix(adata.X) else _exp(adata.X, base)
+
+
 def rows_of(mat: Any) -> Any:
     """``mat`` as a table that gives up a few rows at a time; one that AnnData keeps on disk stays there."""
     if hasattr(mat, "tocsr"):

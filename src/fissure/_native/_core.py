@@ -28,6 +28,9 @@ from ._graph import contacts, query, shell
 from ._stats import _Blocks, _Seen, coarsen, dense
 from ._support import _TILE, CAPACITY, Rows, quadrature, tiles
 
+# Votes are given in single precision.
+_CLOSE = 8.0 * float(np.finfo(np.float32).eps)
+
 
 def _contact_order(contacts, volume):
     """Greedy normalized contacts, without a dense leaf-by-leaf array.
@@ -1435,6 +1438,32 @@ class Fissure:
             need_proba=(2 if exact_all else int(bool(need_proba or need_novelty))), need_novelty=need_novelty,
         )
 
+    def _leading(self, raw, share):
+        """Votes from which the largest of each row can be read, given the shares of the groups.
+
+        No cluster gets more than its whole group, and one of k clusters gets at
+        least a k-th of it. Only groups that can hold the largest vote are asked.
+        """
+        probs, best = np.zeros((len(raw), self.n_clusters_), dtype=np.float64), np.zeros(len(raw))
+        for ci, child in enumerate(self._children):
+            best = np.maximum(best, share[:, ci] / child.n_clusters_)
+            if child.n_clusters_ == 1:
+                probs[:, self._cc_leaf_maps[ci][0]] = share[:, ci]
+        first = share.argmax(axis=1)
+        for likely in (True, False):  # a large vote early on spares the others
+            for ci, child in enumerate(self._children):
+                if child.n_clusters_ == 1:
+                    continue
+                own, dest = share[:, ci], self._cc_leaf_maps[ci]
+                asked = np.flatnonzero(((first == ci) == likely) & (own > 0.0) & (own >= best * (1.0 - _CLOSE)))
+                for rows, whole in ((asked[own[asked] == 1.0], True), (asked[own[asked] != 1.0], False)):
+                    if len(rows):
+                        vote = own[rows, None] * child._vote_raw(raw[rows], need_proba=not whole, need_novelty=False)[0]
+                        probs[rows[:, None], dest[None, :]] = vote
+                        best[rows] = np.maximum(best[rows], vote.max(axis=1))
+        total = share.sum(axis=1, keepdims=True, dtype=np.float64)
+        return (probs / np.where(total > 0.0, total, 1.0)).astype(np.float32)
+
     def _vote_raw(self, raw, *, labels_ref=None, n_classes=None, fine_map=None, fine_n_classes=None, need_proba=True, need_novelty=True, state=None):
         """Evaluate unified within-cluster votes on a raw float64 tile, composing disconnected components."""
         if self._children is None:
@@ -1443,6 +1472,7 @@ class Fissure:
         all_single = (not use_fine) and all(
             child._children is None and child.n_clusters_ == 1 for child in self._children
         )
+        leading = not (use_fine or all_single or need_proba or need_novelty)
         p_comp, _ = self._vote(
             raw,
             labels_ref=self._cc_labels_ref,
@@ -1450,6 +1480,8 @@ class Fissure:
             need_proba=(True if not all_single else (need_proba or need_novelty)),
             need_novelty=False,
         )
+        if leading:
+            return self._leading(raw, p_comp), None
         width_out = fine_n_classes if use_fine else self.n_clusters_
         probs = np.zeros((len(raw), width_out), dtype=np.float64)
         novelty = np.zeros(len(raw), dtype=np.float64) if need_novelty else None

@@ -282,6 +282,31 @@ def _crowd(m, n):
         s = t
 
 
+def _beyond(kept, added):
+    """``A`` when only what the motions have beyond their least direction explains anything.
+
+    ``A = diag(kept) + added added^T`` with a greatest eigenvalue t below one.
+    Returns the same two for ``(A^{-1} - (1 / t - 1) I)^{-1}``, whose greatest is one.
+    The distance of t to the entries, not t, is solved for: every difference
+    below is exact, however small the entries are.
+    """
+    most, squares = float(kept.max()), added * added
+    behind, seen = most - kept, squares > 0.0
+    g, b = squares[seen], behind[seen]
+    past = max(0.0, float((g - b).max(initial=0.0)))
+    while len(g) and (past > 0.0 or b.all()):  # Newton steps from below, until rounding stops them
+        share = g / (b + past)
+        t = past + float((share.sum() - 1.0) / (share @ (1.0 / (b + past))))
+        if not t > past:
+            break
+        past = t
+    top, gap = most + past, behind + past
+    left_over = gap / top + kept
+    share = np.divide(squares, gap, out=np.zeros(len(kept)), where=seen)
+    rest = (0.0 if past > 0.0 else max(0.0, 1.0 - share.sum())) + top * float(np.sum(share / left_over))
+    return kept / left_over, added / (left_over * math.sqrt(rest))
+
+
 @dataclass
 class _Frame:
     """The frame of all merge tests between groups of blocks: its scale, its axes and what they leave to chance."""
@@ -350,6 +375,7 @@ class _Frame:
         kept = variance / (variance + directional * self.power)
         own, other = self.home[list(left.members)], self.home[list(right.members)]
         increment = second = 0.0
+        added = np.zeros(len(kept))
         if own[0] == other[0]:
             step = (math.sqrt(mass) * meeting.length) * meeting.axis
             along = matmul(self.axes, step)
@@ -373,6 +399,7 @@ class _Frame:
             energy = (len(contrast) - 1) * (weights @ ratio) / denominator
             increment = (weights @ (kept * loss)) / denominator
             second = (weights @ (kept**2 * loss)) / denominator
+            added = projection * np.sqrt(kept * loss / denominator)
         # A = v (v I + residual scatter)^{-1}. Under the reference,
         # expected quadratic energy is tr(A). A fractional increase in
         # variance has Fisher information tr(A^2) / 2. Compute both after
@@ -380,6 +407,15 @@ class _Frame:
         untouched = d - len(kept)
         dimension = untouched + kept.sum() + increment
         information = 0.5 * (untouched + kept @ kept + 2.0 * second + increment**2)
+        if not untouched:
+            # Groups that lie on a surface move along it. What they move in
+            # every direction alike is no surface: only what C has beyond its
+            # least eigenvalue explains a displacement.
+            kept, step = _beyond(kept, added)
+            along = (math.sqrt(mass) * meeting.length) * matmul(self.axes, meeting.axis)
+            energy = (kept @ along**2 + (step @ along) ** 2) / variance
+            dimension = kept.sum() + step @ step
+            information = 0.5 * (kept @ kept + 2.0 * (kept @ step**2) + (step @ step) ** 2)
 
         # Information in the common scale, relative to a spherical cloud
         # of the same dimension, is proportional to participation rank.
