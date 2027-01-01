@@ -232,7 +232,7 @@ class _Contact:
     resolved: float
     reach: object  # evaluated only when nothing else joins the two
 
-    def overlap(self):
+    def overlap(self, dest=1.0):
         """Log odds that both are one population, from their positions and spreads.
 
         On a chart the odds of an unresolved scale are the energy orthogonal to
@@ -245,13 +245,37 @@ class _Contact:
             unseen = math.log(self.residual) if self.residual > 0.0 else -math.inf
             chart = np.logaddexp(unseen, -self.spread) - math.log1p(self.residual)
         chart -= math.log1p(self.innovation / (1.0 + self.residual))
-        return float(max(self.resolved, chart))
+        resolved = -math.inf if not dest > 0.0 else (self.resolved if dest >= 1.0 else self.resolved + math.log(dest))
+        return float(max(resolved, chart))
+
+    def margin_with(self, dest=1.0):
+        """Log odds of one population against two, weighting resolved support by ``dest``."""
+        margin = self.base + self.overlap(dest)
+        return margin if margin >= 0.0 else max(margin, min(self.base, 0.0) + self.reach())
 
     @cached_property
     def margin(self):
         """Log odds of one population against two; the two join from zero on."""
-        margin = self.base + self.overlap()
-        return margin if margin >= 0.0 else max(margin, min(self.base, 0.0) + self.reach())
+        return self.margin_with(1.0)
+
+
+def _union_exit_share(links, i, j):
+    """Probability that an independent exit from either block lands on the other."""
+    if i == j:
+        return 0.0
+    q_ij = float(links[i, j])
+    if not q_ij > 0.0:
+        return 0.0
+    row_i, row_j = links[i], links[j]
+    mask_i = row_i > 0.0
+    mask_i[i] = False
+    mask_j = row_j > 0.0
+    mask_j[j] = False
+    ext_i = float(row_i[mask_i].sum())
+    ext_j = float(row_j[mask_j].sum())
+    p_i = min(1.0, max(0.0, q_ij / ext_i)) if ext_i > 0.0 else 0.0
+    p_j = min(1.0, max(0.0, q_ij / ext_j)) if ext_j > 0.0 else 0.0
+    return min(1.0, p_i + p_j - p_i * p_j)
 
 
 def _stretch(clock, residual, conductance, perimeter, mass):
@@ -629,9 +653,10 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None, passage=None, seen
             tested[pair] = frame.contact(parts[i], parts[j], clock, *geometry[pair])
         return tested[pair]
 
-    def open_(forest, t):
+    def open_(forest, t, within):
         """How open a single contact is."""
-        margin = contact(forest, t).margin
+        dest = 1.0 if within else _union_exit_share(links, *forest[t])
+        margin = contact(forest, t).margin_with(dest)
         return margin if passage is None else margin + passage.between(*forest[t])
 
     def join(i, j, meeting, margin):
@@ -757,7 +782,7 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None, passage=None, seen
                         into[j] = i
                     continue
             # The strongest contact without an interface goes first.
-            found = next(((t, m) for t in range(len(forest)) if (m := open_(forest, t)) >= 0.0), None)
+            found = next(((t, m) for t in range(len(forest)) if (m := open_(forest, t, within)) >= 0.0), None)
             if found is not None:
                 t, margin = found
                 join(*forest[t], contact(forest, t).meeting, margin)

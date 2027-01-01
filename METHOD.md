@@ -248,7 +248,7 @@ $$
 S_{\text{surface}}=\log\frac{e+\exp(-D_s)}{1+e}-\log\left(1+\frac{\xi}{1+e}\right).
 $$
 
-The support is the better account, $S=\max(S_{\text{centres}},S_{\text{surface}})$.
+When comparing blocks across distinct coarse groups, $S_{\text{centres}}$ is weighted by the union exit share $\log(p_{A\to B}+p_{B\to A}-p_{A\to B}p_{B\to A})$, where $p_{A\to B}=Q_{AB}/\sum_{h\ne A}Q_{Ah}$ is the probability that an exit from $A$ lands on $B$; this vanishes whenever either block exits exclusively to the other and damps global-origin centre support when both blocks mainly exit elsewhere. The support is the better account, $S=\max(S_{\text{centres}},S_{\text{surface}})$.
 
 **One long axis.** If $b+S<0$, one account is left: the two blocks are the ends of one elongated population. Let $\alpha$ be the probability that the line of centres is the single longest axis of the scatter of either block, averaged over their rows. It compares the scatter along the line with that of a typical direction and with the largest one, each without its first-order sampling bias. Multiply by the affinity $\theta$ of one mode along the line (below). Join if $\min(b,0)+\log\frac{\alpha\theta}{1-\alpha\theta}\ge0$.
 
