@@ -683,6 +683,25 @@ class Arrangement:
         call("fissure_mouths", c_void_p(self._handle), len(sets), *self._lists(sets), np.ones(self.k, np.uint8), out)
         return out
 
+    def mouth_exits(self, sets):
+        """Exit geometry, stationary variance var_pi, and sparse outgoing proposal-flux CSR."""
+        count = len(sets)
+        start, flat = self._lists(sets)
+        if not count:
+            return np.empty((0, 5)), np.zeros(1, np.int64), np.empty(0, np.int32), np.empty(0)
+        room_buf = np.empty(1, np.int64)
+        serial("fissure_arrange_flux_room", c_void_p(self._handle), count, start, flat, room_buf)
+        room = int(room_buf[0])
+        out = np.empty((count, 5))
+        flux_ptr = np.empty(count + 1, np.int64)
+        flux_col = np.empty(max(1, room), np.int32)
+        flux_val = np.empty(max(1, room))
+        written = np.empty(1, np.int64)
+        call("fissure_mouth_exits", c_void_p(self._handle), count, start, flat, np.ones(self.k, np.uint8),
+             out, room, flux_ptr, flux_col, flux_val, written)
+        size = int(written[0])
+        return out, flux_ptr, flux_col[:size], flux_val[:size]
+
     @staticmethod
     def _lists(sets):
         """Starts and members of some label sets, end to end."""

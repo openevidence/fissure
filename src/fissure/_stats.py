@@ -738,22 +738,31 @@ def _passage(thinnest, mean, share, passed, count, total):
     return thin * math.exp(gap * (doubt / (1.0 + doubt)))
 
 
-def _hy_inv_lam(sites, w):
-    """Per-edge inverse velocity-clock rate (d' B d) / (d' Q d) on the site contact graph."""
+def _hy_exit_context(sites, w):
+    """Precompute stationary L2-normalized site coordinates and per-edge inverse velocity-clock rates."""
     from scipy import sparse as _sp
     w_csr = w.tocsr()
     n_s = w_csr.shape[0]
+    ones = _sp.csr_matrix((np.ones(w_csr.nnz, dtype=np.float64), w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
     if n_s <= 1 or w_csr.nnz == 0 or sites.shape[1] == 0:
-        return _sp.csr_matrix((np.ones(w_csr.nnz, dtype=np.float64), w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
+        return ones, np.empty((n_s, 0), dtype=np.float64), 0.0, np.zeros(n_s, dtype=np.float64), 0.0
     deg = np.asarray(w_csr.sum(axis=1)).ravel().astype(np.float64)
     tot_d = float(deg.sum())
     if not tot_d > 0.0:
-        return _sp.csr_matrix((np.ones(w_csr.nnz, dtype=np.float64), w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
+        return ones, np.empty((n_s, 0), dtype=np.float64), 0.0, deg, 0.0
     pi = deg / tot_d
     xc = sites.astype(np.float64) - pi @ sites.astype(np.float64)
     max_abs = float(np.max(np.abs(xc))) if xc.size else 0.0
-    if max_abs > 0.0:
-        xc = xc / max_abs
+    if not (max_abs > 0.0 and math.isfinite(max_abs)):
+        return ones, xc, 0.0, deg, tot_d
+    _, exp = math.frexp(max_abs)
+    exp = max(-1000, min(1000, exp))
+    xc = xc * math.ldexp(1.0, -exp)
+    s_scaled = math.sqrt(float(np.einsum("i,ij,ij->", pi, xc, xc)))
+    sigma_x = math.ldexp(s_scaled, exp)
+    if not (s_scaled > 0.0 and math.isfinite(s_scaled) and math.isfinite(sigma_x)):
+        return ones, xc, 0.0, deg, tot_d
+    xc = xc / s_scaled
     inv_d = np.where(deg > 0.0, 1.0 / np.where(deg > 0.0, deg, 1.0), 0.0)
     rows_e = np.repeat(np.arange(n_s, dtype=np.int32), np.diff(w_csr.indptr))
     cols_e = w_csr.indices
@@ -794,11 +803,16 @@ def _hy_inv_lam(sites, w):
                 edge_den[s0:s1] += np.einsum("ij,ij->i", dx, bx_s[ru] - bx_s[rv])
         good = (rows_e != cols_e) & (edge_den > 1e-18 * np.maximum(1.0, np.abs(edge_num)))
         inv_l = np.where(good, edge_den / np.maximum(edge_num, 1e-18), 1.0)
-    return _sp.csr_matrix((inv_l, w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
+    return _sp.csr_matrix((inv_l, w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape), xc, sigma_x, deg, tot_d
 
 
-def _mouth(w, energy, own, others, inv_lam=None):
-    """Velocity-clock exit geometry of one block against all others as one grounded conductor.
+def _hy_inv_lam(sites, w):
+    """Per-edge inverse velocity-clock rate (d' B d) / (d' Q d) on the site contact graph."""
+    return _hy_exit_context(sites, w)[0]
+
+
+def _mouth(w, energy, own, others, inv_lam=None, *, xc=None, sigma_x=0.0, deg=None, tot_d=0.0, w_edges=None, prop_of_site=None):
+    """Variance-capped velocity-clock exit geometry of one block against all others as one grounded conductor.
 
     The current enters over the volume of the block and leaves through its
     contacts e with the others, which lie at zero. As for a pair, the jump at
@@ -849,14 +863,82 @@ def _mouth(w, energy, own, others, inv_lam=None):
             ili = np.asarray(il_in[ri, ci]).ravel()
             j_in = float(np.sum(ei * ili * (volt[ri] - volt[ci]) ** 2))
     e_out = energy[own][:, others].tocoo()
-    j_out = 0.0
+    j_out_base = 0.0
+    j_out_fb = 0.0
+    f_out = None
+    flux_pairs = []
     if e_out.nnz:
         il_out = inv_lam[own][:, others].tocsr()
         ilo = np.asarray(il_out[e_out.row, e_out.col]).ravel()
-        j_out = float(np.sum(e_out.data * ilo * (volt[e_out.row] ** 2)))
+        f_out = e_out.data * (volt[e_out.row] ** 2)
+        j_out_base = float(np.sum(f_out))
+        j_out_fb = float(np.sum(f_out * ilo))
+        if prop_of_site is not None and j_out_base > 0.0:
+            dest_props = prop_of_site[others[e_out.col]]
+            uniq_p, inv_p = np.unique(dest_props, return_inverse=True)
+            sums_p = np.bincount(inv_p, weights=f_out)
+            inv_base = 1.0 / j_out_base
+            flux_pairs = [(int(h), float(v * inv_base)) for h, v in zip(uniq_p.tolist(), sums_p.tolist()) if v > 0.0]
+
+    var_pi = 0.0
+    j_out = j_out_fb
+    if xc is not None and sigma_x > 0.0 and math.isfinite(sigma_x) and deg is not None and tot_d > 0.0 and xc.shape[1] > 0:
+        d_own = deg[own]
+        m_own = float(d_own.sum())
+        if m_own > 0.0:
+            x_own = xc[own]
+            if len(own) == 1:
+                mu_a = x_own[0]
+                var_scaled = 0.0
+            else:
+                mu_a = (d_own @ x_own) / m_own
+                diff_a = x_own - mu_a
+                var_scaled = float(np.einsum("i,ij,ij->", d_own, diff_a, diff_a)) / m_own
+            sig2 = sigma_x * sigma_x
+            if var_scaled > 0.0:
+                if math.isfinite(sig2):
+                    var_pi = sig2 * var_scaled
+                else:
+                    std_pi = sigma_x * math.sqrt(var_scaled)
+                    var_pi = std_pi * std_pi
+            else:
+                var_pi = 0.0
+            mu_norm2 = float(mu_a @ mu_a)
+            rms2 = var_scaled + mu_norm2
+            if mu_norm2 > 1e-18 * rms2 and j_out_base > 0.0 and e_out.nnz and w_edges is not None:
+                mu_norm = math.sqrt(mu_norm2)
+                u_a = mu_a / mu_norm
+                s_proj = xc @ u_a
+                den_s = float(np.sum((deg / tot_d) * (s_proj * s_proj)))
+                w_r, w_c, w_d = w_edges
+                two_num_b = float(np.sum(w_d * (s_proj[w_r] - s_proj[w_c]) ** 2)) / tot_d
+                if den_s > 0.0 and two_num_b > 1e-18 * den_s:
+                    ds_out = s_proj[own[e_out.row]] - s_proj[others[e_out.col]]
+                    e_step2 = float(np.sum(f_out * (ds_out * ds_out))) / j_out_base
+                    if e_step2 > 1e-18 * den_s:
+                        il_tau = min(2.0 * den_s, e_step2) / two_num_b
+                        s_own = s_proj[own]
+                        s_in_a = 0.0 if len(own) == 1 else float(np.sum(d_own * (s_own - mu_norm) ** 2)) / m_own
+                        b_in_a = 0.0
+                        if w_in.nnz:
+                            uw = w_in.row < w_in.col
+                            if np.any(uw):
+                                b_in_a = float(np.sum(w_in.data[uw] * (s_own[w_in.row[uw]] - s_own[w_in.col[uw]]) ** 2)) / m_own
+                        w_out = w[own][:, others].tocoo()
+                        b_cross_a = (
+                            float(np.sum(w_out.data * (s_own[w_out.row] - s_proj[others[w_out.col]]) ** 2)) / m_own
+                            if w_out.nnz else 0.0
+                        )
+                        b_tot_a = b_in_a + b_cross_a
+                        il_exit = min(il_tau, (s_in_a + b_cross_a * il_tau) / b_tot_a) if b_tot_a > 1e-18 * den_s else il_tau
+                        if il_exit > 0.0 and math.isfinite(il_exit):
+                            j_out = il_exit * j_out_base
+
     j_hy = j_in + j_out
     h_val = 1.0 + value
     walked_unit = (h_val * h_val) * (p_hy / j_hy) if j_hy > 0.0 else (math.inf if p_hy > 0.0 else 0.0)
+    if prop_of_site is not None:
+        return walked_unit, mass, var_pi, flux_pairs
     return walked_unit, mass
 
 
@@ -941,7 +1023,6 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
     parts, volume = list(blocks.parts), blocks.volume.copy()
     count = np.bincount(owner, minlength=len(z)).astype(float)
     log_clock, everything = math.log(clock), volume.sum()
-    packed = np.bincount(z, weights=np.zeros(len(z)) if spread is None else count * spread, minlength=k)
     if sites is not None:
         site_x = np.asarray(sites, dtype=np.float64)
     else:
@@ -952,9 +1033,13 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
                 blk = blk @ x.axes
             np.add.at(site_x, owner[chunk], blk)
         site_x /= np.where(count > 0.0, count, 1.0)[:, None]
-    inv_lam = _hy_inv_lam(site_x, w)
+    inv_lam, xc, sigma_x, deg_s, tot_d = _hy_exit_context(site_x, w)
+    w_coo = w.tocoo()
+    w_edges = (w_coo.row, w_coo.col, w_coo.data)
+    prop_of_site = np.asarray(z, dtype=np.int32)
     members = [[i] for i in range(k)]
     generation, node, merges = list(range(k)), list(range(k)), []
+    live_of = list(range(k))
     tested, exits, pairs = {}, {}, 0
 
     def contact(i, j):
@@ -964,27 +1049,85 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
             tested[key] = frame.contact(parts[i], parts[j], _stretch(log_clock, *geometry), geometry[0])
         return tested[key]
 
-    def away(i):
-        """How open one block is to all others together.
-
-        Escapes over different contacts add up. A block that leaves quickly over
-        many contacts, each of them narrow, is no population of its own.
-        """
+    def exit_info(i):
+        """How open one block is to all others together, stationary variance, and outgoing proposal flux."""
         if generation[i] not in exits:
             others = np.setdiff1d(np.arange(len(z)), group[i])
-            walked_unit, mass = _mouth(w, energy, group[i], others, inv_lam=inv_lam)
-            walked = (1.0 - mass / everything) * walked_unit
-            within = (parts[i].trace() - packed[i]) / parts[i].count if seen_ is None else seen_.within(list(members[i]))
-            exits[generation[i]] = -math.inf if within <= 0.0 else math.log(2.0 * within / walked) if walked > 0.0 else math.inf
+            walked_unit, mass, var_pi, flux_b = _mouth(
+                w, energy, group[i], others, inv_lam=inv_lam,
+                xc=xc, sigma_x=sigma_x, deg=deg_s, tot_d=tot_d,
+                w_edges=w_edges, prop_of_site=prop_of_site,
+            )
+            if not (var_pi > 0.0 and math.isfinite(var_pi) and math.isfinite(walked_unit)):
+                away_i = -math.inf
+            else:
+                walked = (1.0 - mass / everything) * walked_unit
+                away_i = math.log(2.0) + math.log(var_pi) - math.log(walked) if walked > 0.0 else math.inf
+            exits[generation[i]] = (away_i, var_pi, flux_b)
         return exits[generation[i]]
 
-    def open_(i, j):
-        """How open two blocks are: real exits resist better than those of a factor
-        and better than those of a crowd that chance makes of the smaller block."""
-        least = min(away(i), away(j))
-        if least == -math.inf:
-            return least
-        return least + _crowd(min(parts[i].count, parts[j].count), len(x))
+    def leaking(forest):
+        """The first contact in forest order whose exits open under the velocity clock."""
+        # Pass 1: mutual exit in strict forest order (one_best).
+        for i, j in forest:
+            margin = min(exit_info(i)[0], exit_info(j)[0])
+            if margin > -math.inf:
+                margin += _crowd(min(parts[i].count, parts[j].count), len(x))
+            if margin >= 0.0:
+                return [(i, j, margin)]
+
+        # Pass 2: one-sided multi-contact exit into dominant partner (ambient first-look only).
+        if passage is None:
+            live_flux = {}
+            open_cache = {}
+
+            def is_open(b):
+                val = open_cache.get(b)
+                if val is None:
+                    a_b = exit_info(b)[0]
+                    val = (a_b > -math.inf) and (a_b + _crowd(parts[b].count, len(x)) >= 0.0)
+                    open_cache[b] = val
+                return val
+
+            def partner_flux(b):
+                res = live_flux.get(b)
+                if res is None:
+                    by_live = {}
+                    for prop, val in exit_info(b)[2]:
+                        h = live_of[prop]
+                        by_live[h] = by_live.get(h, 0.0) + val
+                    f_max = max(by_live.values(), default=0.0)
+                    res = (by_live, f_max)
+                    live_flux[b] = res
+                return res
+
+            for i, j in forest:
+                best_m = -math.inf
+                for s, p in ((i, j), (j, i)):
+                    if not is_open(s):
+                        continue
+                    a_s, v_s, _ = exit_info(s)
+                    _, v_p, _ = exit_info(p)
+                    by_live, f_max = partner_flux(s)
+                    if len(by_live) < 2:
+                        continue
+                    f_sp = by_live.get(p, 0.0)
+                    if not (f_max > 0.0 and f_sp > 0.0 and f_sp >= f_max * (1.0 - 1e-12)):
+                        continue
+                    m_s = a_s + _crowd(parts[s].count, len(x))
+                    if v_p > 0.0 and v_s > v_p:
+                        m_s -= math.log(v_s / v_p)
+                    if not is_open(p):
+                        closed_sum = sum(val for h, val in sorted(by_live.items()) if not is_open(h))
+                        f_eff = min(1.0, f_sp / closed_sum) if closed_sum > 0.0 else f_sp
+                    else:
+                        f_eff = f_sp
+                    m_s += math.log(f_eff)
+                    if m_s >= 0.0 and m_s > best_m:
+                        best_m = m_s
+                if best_m >= 0.0:
+                    return [(i, j, best_m)]
+        return []
 
     def join(i, j, margin):
         if passage is not None:
@@ -992,6 +1135,8 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
         merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
         node[i] = k + len(merges) - 1
         generation[i] = k + len(merges)
+        for prop in parts[j].members:
+            live_of[prop] = i
         group[i] = np.concatenate((group[i], group[j]))
         group[j] = None
         members[i] = members[i] + members[j]
@@ -999,7 +1144,6 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
         parts[i] = parts[i].join(parts[j])
         parts[j] = None
         volume[i] += volume[j]
-        packed[i] += packed[j]
         links[i].pop(j, None)
         links[j].pop(i, None)
         for t, weight in links[j].items():
@@ -1025,7 +1169,13 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
             if not forest:
                 break
             if passage is not None:
-                hy_sweep = [(i, j, m) for i, j in forest if (m := open_(i, j)) >= 0.0]
+                hy_sweep = []
+                for i, j in forest:
+                    m_ex = min(exit_info(i)[0], exit_info(j)[0])
+                    if m_ex > -math.inf:
+                        m_ex += _crowd(min(parts[i].count, parts[j].count), len(x))
+                    if m_ex >= 0.0:
+                        hy_sweep.append((i, j, m_ex))
                 if hy_sweep:
                     into = list(range(k))
                     for i, j, margin in hy_sweep:
@@ -1042,7 +1192,8 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
             if found is not None:
                 join(*found)
                 continue
-            sweep = [(i, j, m) for i, j in forest if (m := open_(i, j)) >= 0.0]
+            # Every single contact shows one. Close the strongest open exit contact.
+            sweep = leaking(forest) if forest else []
             if not sweep:
                 sweep = _unimodal_sweep_py(x, owner, z, group, forest)
             if not sweep:

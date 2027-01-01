@@ -547,9 +547,13 @@ class _PyTable(_view.Table):
             return z, z, z, 0, [], np.zeros(len(self.count))
         coarse = propose(self.w, self.state) if part is None else np.ascontiguousarray(part, dtype=np.int32)
         proposal = refine(self.w, coarse) if part is None else coarse
+        pts = self.sites
+        sc = self.top[1] / self.x.unit
+        if sc != 1.0:
+            pts = pts * sc
         z, tested, merges, reach = coarsen(
             self.x, len(self.values), self.owner, coarse, proposal,
-            self.w, self.energy, self.variation, self.clock, self.graph_spread, passage, None, sites=self.sites,
+            self.w, self.energy, self.variation, self.clock, self.graph_spread, passage, None, sites=pts,
         )
         return coarse, proposal, z, tested, merges, reach
 

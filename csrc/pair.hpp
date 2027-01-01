@@ -14,9 +14,27 @@
 
 namespace fissure {
 
+namespace detail {
+// |a - b|^2 in eight lanes, matching dot() in base.hpp for vector-width invariance.
+inline double squared_diff_norm(const double* a, const double* b, i64 n) {
+  Eight acc{};
+  i64 i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const Eight d = Eight::load(a + i) - Eight::load(b + i);
+    acc += d * d;
+  }
+  double s = acc.sum();
+  for (; i < n; ++i) {
+    const double d = a[i] - b[i];
+    s += d * d;
+  }
+  return s;
+}
+}  // namespace detail
+
 struct Arrangement {
-  i64 n = 0, k = 0;
-  double uncertainty = 0.0;
+  i64 n = 0, k = 0, dim = 0;
+  double uncertainty = 0.0, tot_d = 0.0, sigma_x = 0.0;
   Buffer<i64> start;       // sites of every proposal
   Buffer<i64> ptr;
   Buffer<u16> col;
@@ -25,14 +43,19 @@ struct Arrangement {
   Buffer<double> rows;     // observations at every site
   Buffer<u16> home;        // proposal of every arranged site
   Buffer<double> inv_lam;  // inverse velocity-clock rate (d' B d) / (d' Q d) per edge
+  Buffer<double> xc;       // n x dim centered & L2-normalized site coords (sum_t wt[t] ||xc_t||^2 = 1)
+  Buffer<double> deg, wt;  // full-graph site degrees D_t and stationary weights pi_t = D_t / tot_d
+  Buffer<i64> prop_deg;    // off-diagonal proposal degree (upper bound on per-proposal outgoing flux nnz)
   // Sums of the contacts of every site with every proposal it touches.
   Buffer<i64> near;
   Buffer<u16> block;
   Buffer<double> weight, heat, area;
   std::vector<double> flow;  // energy between proposals, k x k
 
+  bool has_coords() const { return dim > 0 && sigma_x > 0.0 && std::isfinite(sigma_x) && xc.size() > 0; }
+
   Arrangement(const Csr& g, const double* variance, const i64* count, const i32* label, i64 blocks, int threads,
-              const double* sites = nullptr, i64 dim = 0)
+              const double* sites = nullptr, i64 dim_in = 0)
       : n(g.n), k(blocks) {
     start.reset(k + 1);
     for (i64 i = 0; i < n; ++i) ++start[label[i] + 1];
@@ -108,24 +131,33 @@ struct Arrangement {
         for (i64 q = near[t]; q < near[t + 1]; ++q) flow[static_cast<std::size_t>(a * k + block[q])] += heat[q];
       }
     });
+    prop_deg.reset(k);
+    for (i64 a = 0; a < k; ++a) {
+      i64 d_a = 0;
+      const double* row = flow.data() + static_cast<std::size_t>(a * k);
+      for (i64 b = 0; b < k; ++b) d_a += (b != a && row[b] > 0.0);
+      prop_deg[a] = d_a;
+    }
     inv_lam.reset(std::max<i64>(1, ptr[n]));
     inv_lam.fill(1.0);
-    if (sites && dim > 0 && n > 1 && ptr[n] > 0) {
-      std::vector<double> deg(static_cast<std::size_t>(n), 0.0);
+    if (sites && dim_in > 0 && n > 1 && ptr[n] > 0) {
+      deg.reset(n);
       parallel_for(n, 512, threads, [&](i64 a, i64 b, int) {
         for (i64 t = a; t < b; ++t) {
           double dsum = 0.0;
           const double vt = v[t];
           for (i64 p = ptr[t]; p < ptr[t + 1]; ++p) dsum += energy[p] * (0.5 * (vt + v[col[p]]));
-          deg[static_cast<std::size_t>(t)] = dsum;
+          deg[t] = dsum;
         }
       });
-      double tot_d = 0.0;
-      for (i64 t = 0; t < n; ++t) tot_d += deg[static_cast<std::size_t>(t)];
-      if (tot_d > 0.0) {
+      double total_deg = 0.0;
+      for (i64 t = 0; t < n; ++t) total_deg += deg[t];
+      if (total_deg > 0.0) {
+        dim = dim_in;
+        tot_d = total_deg;
         const std::size_t sd = static_cast<std::size_t>(dim);
-        std::vector<double> wt(static_cast<std::size_t>(n));
-        for (i64 t = 0; t < n; ++t) wt[static_cast<std::size_t>(t)] = deg[static_cast<std::size_t>(t)] / tot_d;
+        wt.reset(n);
+        for (i64 t = 0; t < n; ++t) wt[t] = deg[t] / tot_d;
 
         // Deterministic fixed-chunk weighted mean of site coordinates.
         constexpr i64 kChunk = 256;
@@ -136,7 +168,7 @@ struct Arrangement {
             const i64 lo = c * kChunk, hi = std::min(n, lo + kChunk);
             double* out_mu = chunk_mu.data() + static_cast<std::size_t>(c) * sd;
             for (i64 t = lo; t < hi; ++t) {
-              const double w_t = wt[static_cast<std::size_t>(t)];
+              const double w_t = wt[t];
               const double* row = sites + static_cast<i64>(from[t]) * dim;
               for (i64 h = 0; h < dim; ++h) out_mu[static_cast<std::size_t>(h)] += w_t * row[h];
             }
@@ -150,7 +182,7 @@ struct Arrangement {
         chunk_mu.clear();
         chunk_mu.shrink_to_fit();
 
-        std::vector<double> xc(static_cast<std::size_t>(n) * sd);
+        xc.reset(n * dim);
         parallel_for(n, 256, threads, [&](i64 a, i64 b, int) {
           for (i64 t = a; t < b; ++t) {
             const double* row = sites + static_cast<i64>(from[t]) * dim;
@@ -158,19 +190,68 @@ struct Arrangement {
             for (i64 h = 0; h < dim; ++h) dst[static_cast<std::size_t>(h)] = row[h] - mu[static_cast<std::size_t>(h)];
           }
         });
+        // Orthogonally invariant L2 RMS normalization: sigma_x = sqrt(sum_t wt[t] ||xc_t||^2).
+        // Pre-scale by an exact power of two (frexp/ldexp) to prevent overflow/underflow at 1e+-200
+        // with zero mantissa rounding error.
+        std::vector<double> chunk_max(static_cast<std::size_t>(chunks), 0.0);
+        parallel_for(chunks, 1, threads, [&](i64 ca, i64 cb, int) {
+          for (i64 c = ca; c < cb; ++c) {
+            const i64 lo = c * kChunk, hi = std::min(n, lo + kChunk);
+            double mx = 0.0;
+            for (i64 t = lo; t < hi; ++t) {
+              const double* row = xc.data() + static_cast<std::size_t>(t) * sd;
+              for (i64 h = 0; h < dim; ++h) {
+                const double a = std::abs(row[h]);
+                if (a > mx) mx = a;
+              }
+            }
+            chunk_max[static_cast<std::size_t>(c)] = mx;
+          }
+        });
         double max_abs = 0.0;
-        for (double val : xc) max_abs = std::max(max_abs, std::abs(val));
-        if (max_abs > 0.0) {
-          const double inv_max = 1.0 / max_abs;
+        for (i64 c = 0; c < chunks; ++c) {
+          if (chunk_max[static_cast<std::size_t>(c)] > max_abs) max_abs = chunk_max[static_cast<std::size_t>(c)];
+        }
+        sigma_x = 0.0;
+        if (max_abs > 0.0 && std::isfinite(max_abs)) {
+          int exp = 0;
+          std::frexp(max_abs, &exp);
+          exp = std::max(-1000, std::min(1000, exp));
+          const double scale_down = std::ldexp(1.0, -exp);
           parallel_for(n, 256, threads, [&](i64 a, i64 b, int) {
             for (i64 t = a; t < b; ++t) {
               double* dst = xc.data() + static_cast<std::size_t>(t) * sd;
-              for (i64 h = 0; h < dim; ++h) dst[static_cast<std::size_t>(h)] *= inv_max;
+              for (i64 h = 0; h < dim; ++h) dst[static_cast<std::size_t>(h)] *= scale_down;
             }
           });
+          std::vector<double> chunk_s2(static_cast<std::size_t>(chunks), 0.0);
+          parallel_for(chunks, 1, threads, [&](i64 ca, i64 cb, int) {
+            for (i64 c = ca; c < cb; ++c) {
+              const i64 lo = c * kChunk, hi = std::min(n, lo + kChunk);
+              double s2 = 0.0;
+              for (i64 t = lo; t < hi; ++t) s2 += wt[t] * squared_norm(xc.data() + static_cast<std::size_t>(t) * sd, dim);
+              chunk_s2[static_cast<std::size_t>(c)] = s2;
+            }
+          });
+          double tot_s2 = 0.0;
+          for (i64 c = 0; c < chunks; ++c) tot_s2 += chunk_s2[static_cast<std::size_t>(c)];
+          const double s_scaled = std::sqrt(tot_s2);
+          const double sig = std::ldexp(s_scaled, exp);
+          if (s_scaled > 0.0 && std::isfinite(s_scaled) && std::isfinite(sig)) {
+            sigma_x = sig;
+            const double inv_s = 1.0 / s_scaled;
+            parallel_for(n, 256, threads, [&](i64 a, i64 b, int) {
+              for (i64 t = a; t < b; ++t) {
+                double* dst = xc.data() + static_cast<std::size_t>(t) * sd;
+                for (i64 h = 0; h < dim; ++h) dst[static_cast<std::size_t>(h)] *= inv_s;
+              }
+            });
+          }
         }
 
-        if (dim <= 128) {
+        if (!(sigma_x > 0.0)) {
+          // Constant sites: inv_lam remains 1.0 and has_coords() is false.
+        } else if (dim <= 128) {
           // Low-D exact path (d <= 128 -> B and Q are <= 128 KB each!): zero slab buffers, minimal RAM under parallel _settle!
           const std::size_t dd = sd * sd;
           std::vector<double> mat_b(dd, 0.0), mat_q(dd, 0.0);
@@ -260,13 +341,11 @@ struct Arrangement {
           const std::size_t sn = static_cast<std::size_t>(n);
           std::vector<double> g_xx(sn * sn, 0.0);
           cross(xc.data(), n, xc.data(), n, dim, g_xx.data(), threads);
-          xc.clear();
-          xc.shrink_to_fit();
 
           std::vector<double> g_vx(sn * sn, 0.0);
           parallel_for(n, 64, threads, [&](i64 a, i64 b, int) {
             for (i64 t = a; t < b; ++t) {
-              const double dt = deg[static_cast<std::size_t>(t)];
+              const double dt = deg[t];
               if (!(dt > 0.0)) continue;
               const double vt = v[t];
               const double inv_dt = 1.0 / dt;
@@ -300,7 +379,7 @@ struct Arrangement {
                 const double* xvu = txv.data() + static_cast<std::size_t>(u) * sn;
                 double num = 0.0, den = 0.0;
                 for (i64 k = 0; k < n; ++k) {
-                  const double wk = wt[static_cast<std::size_t>(k)];
+                  const double wk = wt[k];
                   const double dv = xvt[static_cast<std::size_t>(k)] - xvu[static_cast<std::size_t>(k)];
                   const double dx = xxt[static_cast<std::size_t>(k)] - xxu[static_cast<std::size_t>(k)];
                   num += wk * dv * dv;
@@ -336,7 +415,7 @@ struct Arrangement {
             // 1. G_slab = (1/T)(D - W) Xc[:, c0:c0+b] and V_slab = D^{-1}(T G_slab)
             parallel_for(n, 256, threads, [&](i64 a, i64 e, int) {
               for (i64 t = a; t < e; ++t) {
-                const double dt = deg[static_cast<std::size_t>(t)];
+                const double dt = deg[t];
                 double* gt = g_slab.data() + static_cast<std::size_t>(t) * sb;
                 double* vt_out = v_slab.data() + static_cast<std::size_t>(t) * sb;
                 if (!(dt > 0.0)) {
@@ -363,7 +442,7 @@ struct Arrangement {
             // 2. H_slab = (1/T)(D - W) V_slab
             parallel_for(n, 256, threads, [&](i64 a, i64 e, int) {
               for (i64 t = a; t < e; ++t) {
-                const double dt = deg[static_cast<std::size_t>(t)];
+                const double dt = deg[t];
                 double* ht = h_slab.data() + static_cast<std::size_t>(t) * sb;
                 if (!(dt > 0.0)) {
                   std::fill_n(ht, sb, 0.0);
@@ -455,6 +534,17 @@ struct PairGeometry {
   double mass;         // harmonic volume of the pair
 };
 
+struct MouthContext {
+  const double* s_col = nullptr;  // site t has dipole projection s_col[t * s_stride]
+  i64 s_stride = 0;
+  double den_s = 0.0;
+  double two_num_b = 0.0;
+  double mu_s = 0.0;
+  double mass = 0.0;
+  bool has_dipole = false;
+  std::vector<std::pair<i32, double>>* out_flux = nullptr;  // optional normalized sparse outgoing flux
+};
+
 class Pair {
  public:
   explicit Pair(const Arrangement& g, DeviceSystem* device = nullptr)
@@ -468,19 +558,23 @@ class Pair {
   PairGeometry evaluate(const i32* left, i64 lefts, const i32* right, i64 rights, int threads) {
     plan(left, lefts, right, rights);
     alone_ = false;
+    mouth_ctx_ = nullptr;
     return measure(threads);
   }
 
   // One block against all others that conduct, taken together as one conductor
   // without end. The walk starts anywhere in the block and leaves through its
   // contacts with them; what lies beyond the mouth does not matter.
-  PairGeometry mouth(const i32* block, i64 blocks, const u8* conducts, int threads) {
+  PairGeometry mouth(const i32* block, i64 blocks, const u8* conducts, int threads, const MouthContext* ctx = nullptr) {
     plan(block, blocks, nullptr, 0);
     for (i64 b = 0; b < g_.k; ++b) {
       if (conducts[b] && !side_[static_cast<std::size_t>(b)]) side_[static_cast<std::size_t>(b)] = 2;
     }
     alone_ = true;
-    return measure(threads);
+    mouth_ctx_ = ctx;
+    const PairGeometry out = measure(threads);
+    mouth_ctx_ = nullptr;
+    return out;
   }
 
  private:
@@ -512,12 +606,13 @@ class Pair {
     return out;
   }
   PairGeometry finish(int threads, PairGeometry out) {
-    if (alone_) {  // one-pass velocity-clock exit balance from the solved voltage
+    if (alone_) {  // one-pass variance-capped velocity-clock exit balance from the solved voltage
+      if (mouth_ctx_ && mouth_ctx_->out_flux && seg_flux_.size() < segment_.size()) seg_flux_.resize(segment_.size());
       Pool::instance().team(threads, [&](int rank, int size, Barrier& barrier) {
         const auto [begin, end] = share(load_, rank, size);
         const Member me{rank, begin, end, barrier};
         voltage(me);
-        const double walked_unit = mouth_clock(me, 1.0 + out.residual);
+        const double walked_unit = mouth_clock(me, 1.0 + out.residual, mouth_ctx_);
         if (!rank) out.perimeter = walked_unit;
       });
       if (error_) std::rethrow_exception(error_);
@@ -856,48 +951,136 @@ class Pair {
     me.barrier.wait();
   }
 
-  // Velocity-clock exit balance for a single block (side == 1) against all
-  // conducting neighbours (side == 2), reusing the voltage already solved by CG.
-  double mouth_clock(const Member& me, double H) {
+  // Variance-capped velocity-clock exit balance for a single block (side == 1)
+  // against all conducting neighbours (side == 2), reusing the CG voltage.
+  double mouth_clock(const Member& me, double H, const MouthContext* ctx) {
     double* wide = wide_.data();
     const double* x = x_.data();
+    const bool has_dip = ctx && ctx->has_dipole && ctx->s_col != nullptr;
+    const bool want_flux = ctx && ctx->out_flux != nullptr;
+    const double* s_col = has_dip ? ctx->s_col : nullptr;
+    const i64 s_stride = has_dip ? ctx->s_stride : 0;
     each(me, [&](const Segment& e, i64) {
       for (i64 i = e.lo; i < e.hi; ++i) wide[e.base + i] = x[i];
     });
     me.barrier.wait();
     each(me, [&](const Segment& e, i64 q) {
-      double p_in = 0.0, j_acc = 0.0;
+      double p_in = 0.0, j_in = 0.0, j_out_base = 0.0, j_out_fb = 0.0, exit_step2 = 0.0;
+      double s_in_num = 0.0, b_in_num = 0.0, b_cross_num = 0.0;
+      auto* sf = want_flux ? &seg_flux_[static_cast<std::size_t>(q)] : nullptr;
+      if (sf) sf->clear();
       for (i64 i = e.lo; i < e.hi; ++i) {
         const i64 t = e.base + i;
         const double xt = wide[t];
         const double vt = g_.v[t];
+        const double st_val = has_dip ? s_col[t * s_stride] : 0.0;
+        if (has_dip && n_ > 1) {
+          const double ds_m = st_val - ctx->mu_s;
+          s_in_num += g_.deg[t] * ds_m * ds_m;
+        }
+        i32 run_h = -1;
+        double run_f = 0.0;
         for (i64 p = g_.ptr[t]; p < g_.ptr[t + 1]; ++p) {
           const i64 u = g_.col[p];
           if (u == t) continue;
           const double e_tu = g_.energy[p];
           const double inv_l = g_.inv_lam[p];
-          const u8 s_u = side_[static_cast<std::size_t>(g_.home[u])];
+          const u16 h_u = g_.home[u];
+          const u8 s_u = side_[static_cast<std::size_t>(h_u)];
           if (s_u == 1) {
-            p_in += e_tu * (0.5 * (vt + g_.v[u])) * inv_l;
+            const double w_tu = e_tu * (0.5 * (vt + g_.v[u]));
+            p_in += w_tu * inv_l;
             if (t < u) {
               const double diff = xt - wide[u];
-              j_acc += e_tu * inv_l * diff * diff;
+              j_in += e_tu * inv_l * diff * diff;
+              if (has_dip) {
+                const double ds = st_val - s_col[u * s_stride];
+                b_in_num += w_tu * ds * ds;
+              }
             }
           } else if (s_u == 2) {
-            j_acc += e_tu * inv_l * xt * xt;
+            const double f_tu = e_tu * xt * xt;
+            j_out_base += f_tu;
+            j_out_fb += f_tu * inv_l;
+            if (has_dip) {
+              const double ds = st_val - s_col[u * s_stride];
+              const double ds2 = ds * ds;
+              exit_step2 += f_tu * ds2;
+              b_cross_num += (e_tu * (0.5 * (vt + g_.v[u]))) * ds2;
+            }
+            if (sf && f_tu > 0.0) {
+              if (static_cast<i32>(h_u) == run_h) {
+                run_f += f_tu;
+              } else {
+                if (run_h >= 0) sf->emplace_back(static_cast<u16>(run_h), run_f);
+                run_h = static_cast<i32>(h_u);
+                run_f = f_tu;
+              }
+            }
           }
         }
+        if (sf && run_h >= 0) sf->emplace_back(static_cast<u16>(run_h), run_f);
       }
-      sums_[0][static_cast<std::size_t>(q)][0] = p_in;
-      sums_[0][static_cast<std::size_t>(q)][1] = j_acc;
+      auto& slot = sums_[0][static_cast<std::size_t>(q)];
+      slot[0] = p_in;
+      slot[1] = j_in;
+      slot[2] = j_out_base;
+      slot[3] = j_out_fb;
+      slot[4] = exit_step2;
+      auto& slot1 = sums_[1][static_cast<std::size_t>(q)];
+      slot1[0] = s_in_num;
+      slot1[1] = b_in_num;
+      slot1[2] = b_cross_num;
     });
     me.barrier.wait();
     each(me, [&](const Segment& e, i64) {
       for (i64 i = e.lo; i < e.hi; ++i) wide[e.base + i] = 0.0;
     });
     me.barrier.wait();
+    if (me.rank) return 0.0;
     const double p_hy = over_all(0, 0);
-    const double j_hy = over_all(0, 1);
+    const double j_in = over_all(0, 1);
+    const double j_out_base = over_all(0, 2);
+    const double j_out_fb = over_all(0, 3);
+    const double exit_step2 = over_all(0, 4);
+    const double s_in_num = over_all(1, 0);
+    const double b_in_num = over_all(1, 1);
+    const double b_cross_num = over_all(1, 2);
+    double j_out = j_out_fb;
+    if (has_dip && j_out_base > 0.0 && ctx->den_s > 0.0 && ctx->two_num_b > 1e-18 * ctx->den_s) {
+      const double e_step2 = exit_step2 / j_out_base;
+      if (e_step2 > 1e-18 * ctx->den_s) {
+        const double il_tau = std::min(2.0 * ctx->den_s, e_step2) / ctx->two_num_b;
+        const double inv_m = (ctx->mass > 0.0) ? (1.0 / ctx->mass) : 0.0;
+        const double s_in_a = s_in_num * inv_m;
+        const double b_in_a = b_in_num * inv_m;
+        const double b_cross_a = b_cross_num * inv_m;
+        const double b_tot_a = b_in_a + b_cross_a;
+        const double il_exit = (b_tot_a > 1e-18 * ctx->den_s) ? std::min(il_tau, (s_in_a + b_cross_a * il_tau) / b_tot_a) : il_tau;
+        if (il_exit > 0.0 && std::isfinite(il_exit)) j_out = il_exit * j_out_base;
+      }
+    }
+    if (want_flux) {
+      ctx->out_flux->clear();
+      if (j_out_base > 0.0) {
+        if (static_cast<i64>(prop_flux_.size()) < g_.k) prop_flux_.assign(static_cast<std::size_t>(g_.k), 0.0);
+        touched_.clear();
+        for (std::size_t seg = 0; seg < segment_.size(); ++seg) {
+          for (const auto& [h, fv] : seg_flux_[seg]) {
+            if (prop_flux_[h] == 0.0) touched_.push_back(h);
+            prop_flux_[h] += fv;
+          }
+        }
+        std::sort(touched_.begin(), touched_.end());
+        ctx->out_flux->reserve(touched_.size());
+        const double inv_base = 1.0 / j_out_base;
+        for (u16 h : touched_) {
+          ctx->out_flux->emplace_back(static_cast<i32>(h), prop_flux_[h] * inv_base);
+          prop_flux_[h] = 0.0;
+        }
+      }
+    }
+    const double j_hy = j_in + j_out;
     if (!(j_hy > 0.0)) return p_hy > 0.0 ? kInf : 0.0;
     return (H * H) * (p_hy / j_hy);
   }
@@ -1158,6 +1341,10 @@ class Pair {
   std::vector<double> coarse_, lift_;
   std::vector<double> volume_, current_, boundary_, root_, inverse_, column_, r_, p_, s_, x_, between_;
   std::vector<std::pair<u64, i32>> order_, other_;
+  const MouthContext* mouth_ctx_ = nullptr;
+  std::vector<std::vector<std::pair<u16, double>>> seg_flux_;
+  std::vector<double> prop_flux_;
+  std::vector<u16> touched_;
 };
 
 // The arranged graph and the scratch of every thread that works on it.
@@ -1214,9 +1401,22 @@ class Solver {
     });
   }
   void mouths(i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, int threads) {
-    each(count, 1, start, blocks, out, threads, [&](Pair& pair, i64 q, int team) {
-      return pair.mouth(blocks + start[q], start[q + 1] - start[q], conducts, team);
-    });
+    mouth_exits_impl(count, start, blocks, conducts, out, 4, 0, nullptr, nullptr, nullptr, threads);
+  }
+
+  i64 flux_room(i64 count, const i64* start, const i32* blocks) const {
+    i64 total = 0;
+    for (i64 q = 0; q < count; ++q) {
+      i64 deg = 0;
+      for (i64 p = start[q]; p < start[q + 1]; ++p) deg += graph_.prop_deg[blocks[p]];
+      total += std::min(graph_.k, deg);
+    }
+    return total;
+  }
+
+  i64 mouth_exits(i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, i64 room, i64* flux_ptr, i32* flux_col,
+                  double* flux_val, int threads) {
+    return mouth_exits_impl(count, start, blocks, conducts, out, 5, room, flux_ptr, flux_col, flux_val, threads);
   }
 
   // More threads than one per 2^15 contacts do not pay: passing the updated
@@ -1224,6 +1424,306 @@ class Solver {
   static constexpr i64 kPerThread = i64{1} << 15;
 
  private:
+  i64 mouth_exits_impl(i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, i64 out_stride, i64 room, i64* flux_ptr,
+                       i32* flux_col, double* flux_val, int threads) {
+    if (count <= 0) {
+      if (flux_ptr) flux_ptr[0] = 0;
+      return 0;
+    }
+    if (static_cast<int>(pair_.size()) < threads) pair_.resize(static_cast<std::size_t>(threads));
+    const bool want_flux = flux_ptr != nullptr;
+    const bool has_coords = graph_.has_coords();
+    const i64 n = graph_.n, dim = graph_.dim;
+    const std::size_t sd = static_cast<std::size_t>(dim);
+    std::vector<std::vector<std::pair<i32, double>>> per_query_flux(want_flux ? static_cast<std::size_t>(count) : 0);
+
+    constexpr i64 kSlab = 64;
+    constexpr i64 kChunk = 256;
+    const i64 chunks = (n + kChunk - 1) / kChunk;
+
+    struct Range {
+      i64 lo, hi;
+    };
+    auto build_ranges = [&](i64 q, std::vector<Range>& ranges) {
+      ranges.clear();
+      for (i64 p = start[q]; p < start[q + 1]; ++p) {
+        const i64 first = graph_.start[blocks[p]], last = graph_.start[blocks[p] + 1];
+        for (i64 t = first; t < last; t += kChunk) ranges.push_back({t, std::min(last, t + kChunk)});
+      }
+    };
+
+    for (i64 q0 = 0; q0 < count; q0 += kSlab) {
+      const i64 b = std::min(kSlab, count - q0);
+      const std::size_t sb = static_cast<std::size_t>(b);
+      std::vector<double> var_pi(sb, 0.0);
+      std::vector<double> mu_s(sb, 0.0);
+      std::vector<double> mass_q(sb, 0.0);
+      std::vector<u8> has_dip(sb, 0);
+      std::vector<double> dipoles(has_coords ? sb * sd : 0, 0.0);
+
+      if (has_coords) {
+        const double sig2 = graph_.sigma_x * graph_.sigma_x;
+        if (b == 1) {
+          std::vector<Range> ranges;
+          build_ranges(q0, ranges);
+          const i64 nr = static_cast<i64>(ranges.size());
+          double* mu_q = dipoles.data();
+          if (nr == 1 && ranges[0].hi - ranges[0].lo == 1) {
+            const i64 t0 = ranges[0].lo;
+            if (graph_.deg[t0] > 0.0) {
+              mass_q[0] = graph_.deg[t0];
+              std::copy_n(graph_.xc.data() + static_cast<std::size_t>(t0) * sd, sd, mu_q);
+              var_pi[0] = 0.0;
+              const double mu_norm2 = squared_norm(mu_q, dim);
+              if (mu_norm2 > 0.0) {
+                const double norm = std::sqrt(mu_norm2);
+                mu_s[0] = norm;
+                const double inv_norm = 1.0 / norm;
+                for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_norm;
+                has_dip[0] = 1;
+              }
+            }
+          } else {
+            std::vector<double> r_mass(static_cast<std::size_t>(nr), 0.0);
+            std::vector<double> r_mu(static_cast<std::size_t>(nr) * sd, 0.0);
+            parallel_for(nr, 1, threads, [&](i64 ra, i64 rb, int) {
+              for (i64 r = ra; r < rb; ++r) {
+                double m_r = 0.0;
+                double* mu_r = r_mu.data() + static_cast<std::size_t>(r) * sd;
+                for (i64 t = ranges[static_cast<std::size_t>(r)].lo; t < ranges[static_cast<std::size_t>(r)].hi; ++t) {
+                  const double dt = graph_.deg[t];
+                  m_r += dt;
+                  const double* xt = graph_.xc.data() + static_cast<std::size_t>(t) * sd;
+                  for (i64 h = 0; h < dim; ++h) mu_r[static_cast<std::size_t>(h)] += dt * xt[h];
+                }
+                r_mass[static_cast<std::size_t>(r)] = m_r;
+              }
+            });
+            double mass = 0.0;
+            for (i64 r = 0; r < nr; ++r) {
+              mass += r_mass[static_cast<std::size_t>(r)];
+              const double* mu_r = r_mu.data() + static_cast<std::size_t>(r) * sd;
+              for (std::size_t h = 0; h < sd; ++h) mu_q[h] += mu_r[h];
+            }
+            if (mass > 0.0) {
+              mass_q[0] = mass;
+              const double inv_m = 1.0 / mass;
+              for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_m;
+              std::vector<double> r_var(static_cast<std::size_t>(nr), 0.0);
+              parallel_for(nr, 1, threads, [&](i64 ra, i64 rb, int) {
+                for (i64 r = ra; r < rb; ++r) {
+                  double v_r = 0.0;
+                  for (i64 t = ranges[static_cast<std::size_t>(r)].lo; t < ranges[static_cast<std::size_t>(r)].hi; ++t) {
+                    v_r += graph_.deg[t] * detail::squared_diff_norm(graph_.xc.data() + static_cast<std::size_t>(t) * sd, mu_q, dim);
+                  }
+                  r_var[static_cast<std::size_t>(r)] = v_r;
+                }
+              });
+              double var_sum = 0.0;
+              for (i64 r = 0; r < nr; ++r) var_sum += r_var[static_cast<std::size_t>(r)];
+              const double var_scaled = var_sum * inv_m;
+              if (var_scaled > 0.0) {
+                if (std::isfinite(sig2)) {
+                  var_pi[0] = sig2 * var_scaled;
+                } else {
+                  const double std_pi = graph_.sigma_x * std::sqrt(var_scaled);
+                  var_pi[0] = std_pi * std_pi;
+                }
+              } else {
+                var_pi[0] = 0.0;
+              }
+              const double mu_norm2 = squared_norm(mu_q, dim);
+              const double rms2 = var_scaled + mu_norm2;
+              if (mu_norm2 > 1e-18 * rms2) {
+                const double norm = std::sqrt(mu_norm2);
+                mu_s[0] = norm;
+                const double inv_norm = 1.0 / norm;
+                for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_norm;
+                has_dip[0] = 1;
+              }
+            }
+          }
+        } else {
+          parallel_for(b, 1, threads, [&](i64 ca, i64 cb, int) {
+            std::vector<Range> ranges;
+            std::vector<double> tmp_mu(sd);
+            for (i64 c = ca; c < cb; ++c) {
+              build_ranges(q0 + c, ranges);
+              double* mu_q = dipoles.data() + static_cast<std::size_t>(c) * sd;
+              if (ranges.size() == 1 && ranges[0].hi - ranges[0].lo == 1) {
+                const i64 t0 = ranges[0].lo;
+                if (graph_.deg[t0] > 0.0) {
+                  mass_q[static_cast<std::size_t>(c)] = graph_.deg[t0];
+                  std::copy_n(graph_.xc.data() + static_cast<std::size_t>(t0) * sd, sd, mu_q);
+                  var_pi[static_cast<std::size_t>(c)] = 0.0;
+                  const double mu_norm2 = squared_norm(mu_q, dim);
+                  if (mu_norm2 > 0.0) {
+                    const double norm = std::sqrt(mu_norm2);
+                    mu_s[static_cast<std::size_t>(c)] = norm;
+                    const double inv_norm = 1.0 / norm;
+                    for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_norm;
+                    has_dip[static_cast<std::size_t>(c)] = 1;
+                  }
+                }
+                continue;
+              }
+              double mass = 0.0;
+              for (const Range& rg : ranges) {
+                double m_r = 0.0;
+                std::fill(tmp_mu.begin(), tmp_mu.end(), 0.0);
+                for (i64 t = rg.lo; t < rg.hi; ++t) {
+                  const double dt = graph_.deg[t];
+                  m_r += dt;
+                  const double* xt = graph_.xc.data() + static_cast<std::size_t>(t) * sd;
+                  for (i64 h = 0; h < dim; ++h) tmp_mu[static_cast<std::size_t>(h)] += dt * xt[h];
+                }
+                mass += m_r;
+                for (std::size_t h = 0; h < sd; ++h) mu_q[h] += tmp_mu[h];
+              }
+              if (mass > 0.0) {
+                mass_q[static_cast<std::size_t>(c)] = mass;
+                const double inv_m = 1.0 / mass;
+                for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_m;
+                double var_sum = 0.0;
+                for (const Range& rg : ranges) {
+                  double v_r = 0.0;
+                  for (i64 t = rg.lo; t < rg.hi; ++t) {
+                    v_r += graph_.deg[t] * detail::squared_diff_norm(graph_.xc.data() + static_cast<std::size_t>(t) * sd, mu_q, dim);
+                  }
+                  var_sum += v_r;
+                }
+                const double var_scaled = var_sum * inv_m;
+                if (var_scaled > 0.0) {
+                  if (std::isfinite(sig2)) {
+                    var_pi[static_cast<std::size_t>(c)] = sig2 * var_scaled;
+                  } else {
+                    const double std_pi = graph_.sigma_x * std::sqrt(var_scaled);
+                    var_pi[static_cast<std::size_t>(c)] = std_pi * std_pi;
+                  }
+                } else {
+                  var_pi[static_cast<std::size_t>(c)] = 0.0;
+                }
+                const double mu_norm2 = squared_norm(mu_q, dim);
+                const double rms2 = var_scaled + mu_norm2;
+                if (mu_norm2 > 1e-18 * rms2) {
+                  const double norm = std::sqrt(mu_norm2);
+                  mu_s[static_cast<std::size_t>(c)] = norm;
+                  const double inv_norm = 1.0 / norm;
+                  for (std::size_t h = 0; h < sd; ++h) mu_q[h] *= inv_norm;
+                  has_dip[static_cast<std::size_t>(c)] = 1;
+                }
+              }
+            }
+          });
+        }
+      }
+
+      std::vector<i64> active_col(sb, -1);
+      i64 active_b = 0;
+      for (i64 c = 0; c < b; ++c) {
+        if (has_dip[static_cast<std::size_t>(c)]) active_col[static_cast<std::size_t>(c)] = active_b++;
+      }
+      std::vector<double> s_slab, den_s, two_num_b;
+      if (active_b > 0) {
+        const std::size_t sab = static_cast<std::size_t>(active_b);
+        std::vector<double> u_slab(sd * sab);
+        for (i64 c = 0; c < b; ++c) {
+          const i64 col_i = active_col[static_cast<std::size_t>(c)];
+          if (col_i < 0) continue;
+          const double* u = dipoles.data() + static_cast<std::size_t>(c) * sd;
+          for (i64 h = 0; h < dim; ++h) u_slab[static_cast<std::size_t>(h) * sab + static_cast<std::size_t>(col_i)] = u[h];
+        }
+        s_slab.resize(static_cast<std::size_t>(n) * sab);
+        product(graph_.xc.data(), n, dim, u_slab.data(), active_b, s_slab.data(), threads);
+
+        std::vector<double> chunk_den(static_cast<std::size_t>(chunks) * sab, 0.0);
+        std::vector<double> chunk_b(static_cast<std::size_t>(chunks) * sab, 0.0);
+        parallel_for(chunks, 1, threads, [&](i64 ca, i64 cb, int) {
+          for (i64 ch = ca; ch < cb; ++ch) {
+            const i64 lo = ch * kChunk, hi = std::min(n, lo + kChunk);
+            double* cd = chunk_den.data() + static_cast<std::size_t>(ch) * sab;
+            double* cbn = chunk_b.data() + static_cast<std::size_t>(ch) * sab;
+            for (i64 t = lo; t < hi; ++t) {
+              const double wt_t = graph_.wt[t];
+              const double vt = graph_.v[t];
+              const double* st = s_slab.data() + static_cast<std::size_t>(t) * sab;
+              for (i64 col_i = 0; col_i < active_b; ++col_i) cd[static_cast<std::size_t>(col_i)] += wt_t * st[col_i] * st[col_i];
+              for (i64 p = graph_.ptr[t]; p < graph_.ptr[t + 1]; ++p) {
+                const i64 u = graph_.col[p];
+                if (u == t) continue;
+                const double w_tu = graph_.energy[p] * (0.5 * (vt + graph_.v[u]));
+                const double* su = s_slab.data() + static_cast<std::size_t>(u) * sab;
+                for (i64 col_i = 0; col_i < active_b; ++col_i) {
+                  const double diff = st[col_i] - su[col_i];
+                  cbn[static_cast<std::size_t>(col_i)] += w_tu * diff * diff;
+                }
+              }
+            }
+          }
+        });
+        den_s.assign(sab, 0.0);
+        two_num_b.assign(sab, 0.0);
+        for (i64 col_i = 0; col_i < active_b; ++col_i) {
+          double ds = 0.0, tb = 0.0;
+          for (i64 ch = 0; ch < chunks; ++ch) {
+            ds += chunk_den[static_cast<std::size_t>(ch) * sab + static_cast<std::size_t>(col_i)];
+            tb += chunk_b[static_cast<std::size_t>(ch) * sab + static_cast<std::size_t>(col_i)];
+          }
+          den_s[static_cast<std::size_t>(col_i)] = ds;
+          two_num_b[static_cast<std::size_t>(col_i)] = tb / graph_.tot_d;
+        }
+      }
+
+      std::vector<i64> work(sb, 0);
+      for (i64 c = 0; c < b; ++c) {
+        const i64 q = q0 + c;
+        for (i64 p = start[q]; p < start[q + 1]; ++p) work[static_cast<std::size_t>(c)] += graph_.contacts(blocks[p]);
+      }
+      deal(work, kPerThread, threads, [&](i64 c, int slot, int team) {
+        const i64 q = q0 + c;
+        auto& pair = pair_[static_cast<std::size_t>(slot)];
+        if (!pair) pair = std::make_unique<Pair>(graph_, device_.get());
+        MouthContext ctx{};
+        const i64 col_i = active_col[static_cast<std::size_t>(c)];
+        if (col_i >= 0) {
+          ctx.s_col = s_slab.data() + col_i;
+          ctx.s_stride = active_b;
+          ctx.den_s = den_s[static_cast<std::size_t>(col_i)];
+          ctx.two_num_b = two_num_b[static_cast<std::size_t>(col_i)];
+          ctx.mu_s = mu_s[static_cast<std::size_t>(c)];
+          ctx.mass = mass_q[static_cast<std::size_t>(c)];
+          ctx.has_dipole = true;
+        }
+        if (want_flux) ctx.out_flux = &per_query_flux[static_cast<std::size_t>(q)];
+        const PairGeometry r = pair->mouth(blocks + start[q], start[q + 1] - start[q], conducts, team, &ctx);
+        double* dst = out + out_stride * q;
+        dst[0] = r.residual;
+        dst[1] = r.conductance;
+        dst[2] = r.perimeter;
+        dst[3] = r.mass;
+        if (out_stride >= 5) dst[4] = var_pi[static_cast<std::size_t>(c)];
+      });
+    }
+
+    if (!want_flux) return 0;
+    i64 total = 0;
+    flux_ptr[0] = 0;
+    for (i64 q = 0; q < count; ++q) {
+      total += static_cast<i64>(per_query_flux[static_cast<std::size_t>(q)].size());
+      flux_ptr[q + 1] = total;
+    }
+    if (total > room) return -1;
+    for (i64 q = 0; q < count; ++q) {
+      const i64 base = flux_ptr[q];
+      const auto& row = per_query_flux[static_cast<std::size_t>(q)];
+      for (std::size_t i = 0; i < row.size(); ++i) {
+        flux_col[base + static_cast<i64>(i)] = row[i].first;
+        flux_val[base + static_cast<i64>(i)] = row[i].second;
+      }
+    }
+    return total;
+  }
+
   template <class F>
   void each(i64 count, i64 sides, const i64* start, const i32* blocks, double* out, int threads, F&& solve) {
     if (static_cast<int>(pair_.size()) < threads) pair_.resize(static_cast<std::size_t>(threads));

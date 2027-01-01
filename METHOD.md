@@ -170,21 +170,33 @@ No passage is narrower than its thinnest contour. Where $\bar A<\check A$, the s
 
 ## The exits of a block
 
-A block may be open to all others together although each single contact is narrow: the level of one factor in a product of many has contacts with every other level. When independent factors have unequal numbers of levels, a coarser factor changes less often per step than a finer factor. To normalize unequal refresh rates without tuning parameters, let $X_c$ be the site coordinates centred under the stationary law $\pi_i = D_i / V$, let $U = (I - D^{-1}W)X_c$ be the expected one-step displacement, and define the two symmetric second-moment matrices $B = \mathbb E_\pi[X_c^T U] = V^{-1} X_c^T(D - W)X_c$ and $Q = \mathbb E_\pi[U^T U]$. On each contact $(i,j)$ with displacement $\delta_{ij} = X_{c,i} - X_{c,j}$, the inverse characteristic forecast time is
+A block may be open to all others together although each single contact is narrow: the level of one factor in a product of many has contacts with every other level. When independent factors have unequal numbers of levels, a coarser factor changes less often per step than a finer factor. To normalize unequal refresh rates without tuning parameters, let $X_c$ be the site coordinates centred under the stationary law $\pi_i = D_i / V$ and scaled by their stationary RMS norm $\sigma_X = \sqrt{\mathbb E_\pi[\|X_c\|^2]}$, let $U = (I - D^{-1}W)X_c$ be the expected one-step displacement, and define the symmetric second-moment matrices $\Sigma = \mathbb E_\pi[X_c^T X_c]$, $B = \mathbb E_\pi[X_c^T U] = V^{-1} X_c^T(D - W)X_c$, and $Q = \mathbb E_\pi[U^T U]$. On each interior contact $(i,j)$ with displacement $\delta_{ij} = X_{c,i} - X_{c,j}$, the inverse characteristic forecast time is
 
 $$
 \lambda_{ij} = \frac{\delta_{ij}^T Q \delta_{ij}}{\delta_{ij}^T B \delta_{ij}},
 $$
 
-which is invariant to translation, scaling, orthogonal rotation, and row or column permutation, and reduces identically to a constant when all directions relax at the same rate. Reusing the grounded mouth voltage $u$ already solved by conjugate gradients on block $A$ (with $u = 0$ outside $A$ and stationary mean $H_A = 1 + r_A = C_A R_A$, where $r_A = C_A R_A - 1$ is the excess resistance), accumulate in one edge pass
+which is invariant to translation, scaling, orthogonal rotation, and row or column permutation, and reduces identically to a constant when all directions relax at the same rate. On the outgoing contacts of block $A$, diagonal multi-column steps can mix fast tangential modes with the slow exit direction and inflate $\lambda_{ij}$ by Cauchy–Schwarz heterogeneity. Let $x_{c,i} = x_i - \bar x_\pi$ be the stationary-centred site coordinates, $\hat u_A = \mu_{\pi,A} / \|\mu_{\pi,A}\|$ the unit stationary mean direction of $A$ in centred coordinates ($\mu_{\pi,A} = \sum_{i\in A}\frac{D_i}{V_A} x_{c,i}$), $s_i = x_{c,i} \cdot \hat u_A$ the projected site coordinates, and $w_{ij} = E_{ij} u_i^2$ the mouth exit-flux weight from the grounded voltage $u$ already solved by conjugate gradients (with $u = 0$ outside $A$ and stationary mean $H_A = C_A R_A$). The variance-capped one-step exit rate along $\hat u_A$ is
+
+$$
+\lambda_\tau^{-1}(A) = \frac{\min\!\left(2\,\hat u_A^T \Sigma \hat u_A,\; \mathbb E_{\mathrm{exit}}\big[(\delta_{ij}\cdot \hat u_A)^2\big]\right)}{2\,\hat u_A^T B \hat u_A},
+$$
+
+and weighting within-block motion $s_{\mathrm{in},A} = \frac{1}{V_A}\sum_{i\in A} D_i(s_i - \mu_{s,A})^2$, $B_{\mathrm{in},A} = \frac{1}{V_A}\sum_{i<j\in A} W_{ij}(s_i - s_j)^2$ against cross-boundary motion $B_{\mathrm{cross},A} = \frac{1}{V_A}\sum_{i\in A,\,j\notin A} W_{ij}(s_i - s_j)^2$ gives the energy-weighted exit clock
+
+$$
+\lambda_{\mathrm{exit}}^{-1}(A) = \min\!\left(\lambda_\tau^{-1}(A),\; \frac{s_{\mathrm{in},A} + B_{\mathrm{cross},A}\,\lambda_\tau^{-1}(A)}{B_{\mathrm{in},A} + B_{\mathrm{cross},A}}\right).
+$$
+
+On any single-factor categorical split of arbitrary marginal skewness or cardinality, $s_{\mathrm{in},A} = B_{\mathrm{in},A} = 0$ so $\lambda_{\mathrm{exit}}^{-1}(A) = \lambda_\tau^{-1}(A) = \lambda_f^{-1}$ identically; on separated high-dimensional continuous clusters where most Dirichlet energy along $\hat u_A$ lies inside $A$, $B_{\mathrm{in},A} \gg B_{\mathrm{cross},A}$ so $\lambda_{\mathrm{exit}}^{-1}(A)$ is capped by the local within-cluster relaxation time $s_{\mathrm{in},A}/B_{\mathrm{in},A}$ without inter-cluster inflation, while low-dimensional manifolds where $s_{\mathrm{in},A}/B_{\mathrm{in},A} > \lambda_\tau^{-1}(A)$ remain capped at $\lambda_\tau^{-1}(A)$. Accumulating in one edge pass
 
 $$
 P_A = \sum_{i,j\in A} \frac{W_{ij}}{\lambda_{ij}}, \qquad
-J_A = \sum_{\substack{i<j \\ i,j\in A}} \frac{E_{ij}(u_i - u_j)^2}{\lambda_{ij}} + \sum_{i\in A,\, j\notin A} \frac{E_{ij} u_i^2}{\lambda_{ij}}, \qquad
-\ell_A^2 = \left(1 - \frac{V_A}{V}\right) H_A^2 \frac{P_A}{J_A}.
+J_A = \sum_{\substack{i<j \\ i,j\in A}} \frac{E_{ij}(u_i - u_j)^2}{\lambda_{ij}} + \lambda_{\mathrm{exit}}^{-1}(A)\sum_{i\in A,\, j\notin A} E_{ij} u_i^2, \qquad
+\ell_A^2 = \left(1 - \frac{V_A}{V}\right) H_A^2 \frac{P_A}{J_A},
 $$
 
-In a product of independent factors of **arbitrary** cardinalities, $\ell_A^2$ is bounded above by **twice** the variance $\mathrm{var}(A)$ inside any subset of levels of any factor (with equality on every single level) (reducing identically to $R_A V_A (1 - V_A/V)(1 - q_A)$ when $\lambda_{ij}$ is constant). For tall tables ($n \ge d$), $B$ and $Q$ are evaluated in 64-column slabs via $G = V^{-1}(D-W)X_c$ and $H = V^{-1}(D-W)U$ without ever allocating a $d \times d$ matrix; for wide tables ($n < d$), the exact dual Gram form $G_{XX} = X_c X_c^T$ avoids $d \times d$ storage entirely.
+gives $\ell_A^2 = 2\,\mathrm{var}_\pi(A)$ exactly inside any subset of levels of any product factor, where $\mathrm{var}_\pi(A) = \sum_{i\in A}\frac{D_i}{V_A}\|x_i - \mu_{\pi,A}\|^2$ is measured under the same stationary law $\pi$ as the walk (and naturally excludes within-cell Voronoi spread on packed supports). For tall tables ($n \ge d$), $B$ and $Q$ are evaluated in 64-column slabs via $G = V^{-1}(D-W)X_c$ and $H = V^{-1}(D-W)U$ without ever allocating a $d \times d$ matrix; for wide tables ($n < d$), the exact dual Gram form $G_{XX} = X_c X_c^T$ avoids $d \times d$ storage entirely.
 
 A real group holds the walk longer. So does a crowd of rows that chance makes: $m$ rows where $m/t$ are expected have exits that resist $t$ times as well. A Poisson count of mean $m/t$ reaches $m$ at a price of $m(\log t-1+1/t)$ nats, and a table has $Nt/m$ places where $m/t$ rows are expected. The largest crowd that chance makes has
 
@@ -192,7 +204,13 @@ $$
 m\left(\log t_m-1+\frac1{t_m}\right)=\log\frac{Nt_m}m .
 $$
 
-For eight of 10,000 rows $t=7.4$, for a thousand of them $1.07$. A single row is a crowd of any size. When no pair is joined by the direct contact rule above, every forest contact between two blocks $A,B$ that are **both** open ($\ell^2/(2\,\mathrm{var})\le t_m$, with $m$ the rows of the smaller block, since both meet at the same contact) is closed together in one sweep, and direct contact testing then resumes.
+For eight of 10,000 rows $t=7.4$, for a thousand of them $1.07$. A single row is a crowd of any size. Write $a_A = \log(2\,\mathrm{var}_\pi(A)/\ell_A^2)$ and call $A$ open when $a_A + \log t_{n_A} \ge 0$. When no pair is joined by the direct contact rule above, the strongest forest contact between two mutually open blocks ($\min(a_A, a_B) + \log t_{\min(n_A,n_B)} \ge 0$) is joined first. If no mutual pair qualifies (and outside held-out passage checks), the strongest forest contact where one open block $s$ with multiple live exit partners exits into its dominant live partner $p$ ($f_{s\to p} = \max_h f_{s\to h}$, with $f_{s\to h} = (\sum_{i\in s,j\in h} E_{ij}u_i^2)/(\sum_{i\in s,j\notin s} E_{ij}u_i^2)$) satisfies
+
+$$
+a_s - \max\!\left(0,\log\frac{\mathrm{var}_\pi(s)}{\mathrm{var}_\pi(p)}\right)\mathbf{1}_{\mathrm{var}_\pi(p)>0} + \log f_{\mathrm{closed}}(s\to p) + \log t_{n_s} \ge 0,
+$$
+
+where $f_{\mathrm{closed}}(s\to p) = f_{s\to p} / \sum_{h\text{ closed}} f_{s\to h}$ (the share of $s$'s closed-target exit flux reaching $p$, or $f_{s\to p}$ if $p$ is open), closing one contact at a time before direct contact testing resumes. The variance cap prevents a wider cloud from absorbing a tighter closed group, while $f_{\mathrm{closed}}$ prevents a small open cluster leaking evenly across multiple closed clusters from collapsing into one of them.
 
 ### Unimodal tail sectors without tuning parameters
 

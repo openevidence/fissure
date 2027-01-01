@@ -521,7 +521,13 @@ class _Table(_view.Table):
                 return z, z, z, 0, [], np.zeros(1)
             coarse = self.graph.propose() if part is None else np.ascontiguousarray(part, np.int32)
             proposal = self.graph.refine(coarse) if part is None else coarse
-            z, tested, merges, *_, reach = coarsen(x, self.owner, self.count, coarse, proposal, self.graph, self.sites.load(), passage)
+            if self.sites.unit != x.source.unit or not np.array_equal(self.sites.origin, x.source.origin):
+                rel = self.sites._view()
+                rel.relocate(x.source.origin, x.source.unit, x.source.mean)
+                pts = rel.load()
+            else:
+                pts = self.sites.load()
+            z, tested, merges, *_, reach = coarsen(x, self.owner, self.count, coarse, proposal, self.graph, pts, passage)
             return coarse, proposal, z, tested, merges, reach
         finally:
             # Lets go of the working space of the rows.

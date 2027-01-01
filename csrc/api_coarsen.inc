@@ -30,6 +30,23 @@ extern "C" int fissure_mouths(void* handle, i64 count, const i64* start, const i
   return guard([&] { static_cast<Solver*>(handle)->mouths(count, start, blocks, conducts, out, threads); });
 }
 
+// Exact upper bound on sparse outgoing proposal-flux CSR entries for a batch of blocks.
+extern "C" int fissure_arrange_flux_room(void* handle, i64 count, const i64* start, const i32* blocks, i64* room) {
+  return guard([&] { *room = static_cast<Solver*>(handle)->flux_room(count, start, blocks); });
+}
+
+// Variance-capped exit geometry, stationary variance var_pi, and sparse outgoing
+// exit-flux fractions per original proposal (CSR: flux_ptr[count+1], flux_col, flux_val).
+// out[5 * q + {0..4}] = {residual, conductance, walked_unit, mass, var_pi}.
+extern "C" int fissure_mouth_exits(void* handle, i64 count, const i64* start, const i32* blocks, const u8* conducts, double* out, i64 room,
+                                   i64* flux_ptr, i32* flux_col, double* flux_val, i64* written, int threads) {
+  return guard([&] {
+    const i64 n = static_cast<Solver*>(handle)->mouth_exits(count, start, blocks, conducts, out, room, flux_ptr, flux_col, flux_val, threads);
+    if (n < 0) throw std::bad_alloc();
+    *written = n;
+  });
+}
+
 // Nearest-neighbour chains for weighted Ward linkage: reciprocal neighbours
 // can be joined at once because an increase never shrinks. mass and centres
 // are overwritten; ties favour the preceding link.
