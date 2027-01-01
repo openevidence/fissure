@@ -267,10 +267,18 @@ $$
 z=\frac{2s}{1+p+q+\sqrt{(1+p+q)^2-4(p-q)s}} .
 $$
 
-The spread may also change steadily along the line of centres within one population. Then the mean slope of the log variance across the line lies between the slopes inside the two blocks, which their third moments give. Let $D_\parallel$ be the cost of what this trend leaves unexplained, and $\varsigma$ the share of the squared gradient of the spread that runs along the line, times $\theta$. Then
+Writing $D_r$ for this divergence at rank $r$, when $d>1$ split each measured spread along and across the line of centres, $u_{A,\parallel}=(\hat\Delta^T S_A\hat\Delta+s_0/d)/a$ and $u_{A,\perp}=u_A-u_{A,\parallel}$ (likewise for $B$), and cap the isotropic divergence by the two-subspace sum:
 
 $$
-D_s=-\log\left[\varsigma e^{-D_\parallel}+(1-\varsigma)e^{-D}\right].
+D_{\rm apart}=\min\!\left(D_r(u_A,u_B),\;D_{\min(1,r)}(u_{A,\parallel},u_{B,\parallel})+D_{(r-1)_+}(u_{A,\perp},u_{B,\perp})\right).
+$$
+
+This reduces identically to $D_r(u_A,u_B)$ under isotropic scaling, while preventing a rank-one tail along $\hat\Delta$ from being charged across all $r$ dimensions.
+
+The spread may also change steadily along the line of centres within one population. Then the mean slope of the log variance across the line lies between the slopes inside the two blocks, which their third moments give. Let $D_\parallel$ be the cost on the $(r-1)_+$ transverse dimensions of what this trend leaves unexplained (capped at $D_{\rm apart}$), and $\varsigma$ the share of the squared gradient of the spread that runs along the line, times $\theta$. Then
+
+$$
+D_s=-\log\left[\varsigma e^{-D_\parallel}+(1-\varsigma)e^{-D_{\rm apart}}\right].
 $$
 
 $\theta$ is the affinity of what separates the rows on the line beyond the reach of one mode. Cut them in two where the variance within both parts is least. The means then lie $\varrho$ from the cut. If the rows have one mode, the density falls away from the cut on the side without it. That half is a mixture of uniform laws from the cut on (Khintchine), with a variance of at least $\varrho^2/3$. The other half keeps that density up to the mode, and has the least variance with an atom there: $\varrho^2\kappa(1+3s)/(3(1+s)^3)$, with $\kappa$ the lighter over the heavier mass and $s=\sqrt{1-\kappa}$. Both bounds are attained. Only the squared distance beyond them counts, as a Gaussian affinity.
@@ -284,7 +292,7 @@ W=S_A+S_B+\frac{2s_0}dI,\quad v=\frac{\mathrm{tr}W}{(a+b)r},\quad \alpha_0=\frac
 C=(1-\alpha_0)\frac{Y^T(I-cc^T)Y}{K-1},\quad A=v\left(vI+C-\lambda_{\min}(C)I\right)^{-1},
 $$
 
-$\alpha_0$ is the share of the squared scatter along the identity. Only the rest can be explained by the motion of other centres. Under $vI$, $\mathbb E[y^TAy/v]=\mathrm{tr}A$. A line along which the blocks have less than their share of variance, $\mathrm{lack}=\max(0,1-\hat\Delta^TW\hat\Delta/((a+b)v))$, first makes up for that. With the excess $x=\max(0,(y^TAy/v-(a+b)\,\mathrm{lack})/\mathrm{tr}A-1)$ and the information $\tfrac12\mathrm{tr}(A^2)$, the profiled likelihoods of a common scale and of a scale $1+x$ of its own differ by
+$\alpha_0$ is the share of the squared scatter along the identity. Only the rest can be explained by the motion of other centres. Under $vI$, $\mathbb E[y^TAy/v]=\mathrm{tr}A$. Compare the within-block variance along the line, $v_\parallel=\hat\Delta^TW\hat\Delta/(a+b)$, to $v$. When $v_\parallel<v$, the displacement first makes up for the missing variance $\mathrm{lack}=\max(0,1-v_\parallel/v)$. When $v_\parallel>v$, the directional share of the excess within-block variance along $\hat\Delta$ enters the residual covariance as a rank-one term, $C_\parallel=C+(1-\alpha_0)(v_\parallel-v)_+\hat\Delta\hat\Delta^T$, reducing $E=y^TAy/v$ by Sherman–Morrison to $E_\parallel=E/(1+(1-\alpha_0)(v_\parallel-v)_+E/\|y\|^2)$. With the excess $x=\max(0,(E_\parallel-(a+b)\,\mathrm{lack})/\mathrm{tr}A-1)$ and the information $\tfrac12\mathrm{tr}(A^2)$, the profiled likelihoods of a common scale and of a scale $1+x$ of its own differ by
 
 $$
 \mathcal E=\frac{\alpha_0}2\mathrm{tr}(A^2)\left[(a+b+1)\log\left(1+\frac x{a+b+1}\right)-\log(1+x)\right],\qquad

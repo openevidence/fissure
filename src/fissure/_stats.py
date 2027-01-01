@@ -170,7 +170,7 @@ def _one_mode(n, below, gap2, low, high):
     return math.exp(-0.25 * excess / (low + high)) if low + high > 0.0 else 0.0
 
 
-def _spread_distance(left, right, av, bv, along, length, axis, rank, line):
+def _spread_distance(left, right, av, bv, along, length, axis, rank, line, prior=0.0):
     """Negative log overlap of the spreads of two blocks.
 
     Either each block has a spread of its own, or both belong to one population
@@ -184,9 +184,32 @@ def _spread_distance(left, right, av, bv, along, length, axis, rank, line):
     """
     if not (0.0 < av < math.inf and 0.0 < bv < math.inf) or not left.mean.size:
         return 0.0
-    apart = _scale_distance(av, bv, left.count, right.count, rank)
-    if not apart > 0.0 or length <= 0.0:
-        return max(0.0, apart)
+    a, b, d = left.count, right.count, left.mean.size
+    apart_iso = _scale_distance(av, bv, a, b, rank)
+    if not apart_iso > 0.0 or length <= 0.0:
+        return max(0.0, apart_iso)
+    # Split along the line of centres (rank <= 1) and across it (rank - 1),
+    # capped by the isotropic divergence so a rank-1 tail arm is not charged
+    # across all effective dimensions.
+    r_par = min(1.0, rank) if d > 1 else rank
+    r_perp = max(0.0, rank - 1.0) if d > 1 else 0.0
+    apart = apart_iso
+    if d > 1:
+        iso_one = prior / d if prior > 0.0 else 0.0
+        al_a = (along[0] + iso_one) / a
+        al_b = (along[1] + iso_one) / b
+        perp_a = av - al_a
+        perp_b = bv - al_b
+        if (
+            0.0 < al_a < math.inf
+            and 0.0 < al_b < math.inf
+            and (r_perp <= 0.0 or (0.0 < perp_a < math.inf and 0.0 < perp_b < math.inf))
+        ):
+            d_par = _scale_distance(al_a, al_b, a, b, r_par)
+            d_perp = _scale_distance(perp_a, perp_b, a, b, r_perp) if r_perp > 0.0 else 0.0
+            apart = min(apart_iso, d_par + d_perp)
+    if not apart > 0.0:
+        return 0.0
     rows = line()
     halves, cubes = _halves(np.sort(np.concatenate(rows))), [float(np.sum((t - t.mean()) ** 3)) for t in rows]
     across, slopes = [], []
@@ -197,11 +220,16 @@ def _spread_distance(left, right, av, bv, along, length, axis, rank, line):
         slopes.append(length * moment / (form * rest) if form * rest > 0.0 else 0.0)
     ratio = math.log(across[0]) - math.log(across[1]) if min(across) > 0.0 else 0.0
     half = 0.5 * (ratio - min(max(ratio, min(slopes)), max(slopes)))
-    if abs(2.0 * half) >= abs(math.log(av) - math.log(bv)):
+    if r_perp > 0.0:
+        if not math.isfinite(half) or abs(half) > 350.0:
+            return apart
+        joint = min(apart, _scale_distance(math.exp(half), math.exp(-half), a, b, r_perp))
+    else:
+        joint = 0.0
+    if joint >= apart:
         return apart  # the trend explains nothing
-    joint = min(apart, _scale_distance(math.exp(half), math.exp(-half), left.count, right.count, rank))
     share = float(_direction(left.radial / av + right.radial / bv)[1] @ axis) ** 2
-    share *= _one_mode(left.count + right.count, *halves)
+    share *= _one_mode(a + b, *halves)
     if share <= 0.0:
         return apart
     rest = math.log1p(-share) if share < 1.0 else -math.inf
@@ -379,6 +407,7 @@ class _Frame:
         spread = _spread_distance(
             left, right, av, bv, along, length, axis, self.rank,
             lambda: [self._positions(block, axis) for block in (left, right)],
+            self.variance,
         )
 
         # Two centres drawn around that of the rows in reach, in as many
@@ -436,8 +465,14 @@ class _Frame:
                 explained = 1.0 / (1.0 / explained - 1.0 / explained[-1] + 1.0)
                 energy = mass * float(explained @ (turn.T @ (self.axes @ delta)) ** 2) / variance
                 dimension, fisher = explained.sum(), 0.5 * explained @ explained
-        # The displacement first makes up for the variance missing along its line.
-        lack = max(0.0, 1.0 - (sum(along) + iso) / ((a + b) * variance))
+        # Along the line of centres, account for both variance deficit (lack)
+        # and excess within-block directional variance (rank-one Sherman-Morrison).
+        v_along = (sum(along) + iso) / (a + b)
+        if directional > 0.0 and v_along > variance and length > 0.0 and mass > 0.0 and 0.0 < energy < math.inf:
+            denom = mass * length * length
+            if 0.0 < denom < math.inf:
+                energy /= 1.0 + directional * (v_along - variance) * energy / denom
+        lack = max(0.0, 1.0 - v_along / variance)
         excess = max(0.0, (energy - (a + b) * lack) / dimension - 1.0)
         units = a + b + 1
         gain = units * math.log1p(excess / units) - math.log1p(excess)

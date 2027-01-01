@@ -96,8 +96,12 @@ def _innovation(x, left, right, others, prior, rank):
     precision = np.linalg.inv(v * np.eye(d) + (1.0 - round_share) * others)
     kept = v * precision
     axis = delta / np.linalg.norm(delta)
-    lack = max(0.0, 1.0 - (axis @ inner @ axis) / (n * v) + 0.0)
-    excess = max(0.0, (mass * delta @ precision @ delta - n * lack) / kept.trace() - 1.0)
+    v_along = float(axis @ inner @ axis) / n
+    prec_dir = np.linalg.inv(
+        v * np.eye(d) + (1.0 - round_share) * (max(0.0, v_along - v) * np.outer(axis, axis) + others)
+    )
+    lack = max(0.0, 1.0 - v_along / v + 0.0)
+    excess = max(0.0, (mass * delta @ prec_dir @ delta - n * lack) / kept.trace() - 1.0)
     gain = (n + 1) * math.log1p(excess / (n + 1)) - math.log1p(excess)
     return np.logaddexp(0.0, 0.5 * np.trace(kept @ kept) * round_share * gain - math.log(math.comb(n, b))) / mass
 
